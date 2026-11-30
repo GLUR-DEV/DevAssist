@@ -1,0 +1,201 @@
+const crypto = require('crypto');
+
+// Builds the sidebar HTML. CSS and JS are inlined so nothing external has to load.
+function getHtml(cspSource) {
+  const nonce = crypto.randomBytes(16).toString('hex');
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style nonce="${nonce}">
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    padding: 12px;
+    color: var(--vscode-foreground);
+    font-family: var(--vscode-font-family);
+    font-size: var(--vscode-font-size);
+  }
+  .composer { display: flex; flex-direction: column; gap: 8px; }
+  input, textarea {
+    width: 100%;
+    padding: 6px 8px;
+    color: var(--vscode-input-foreground);
+    background: var(--vscode-input-background);
+    border: 1px solid var(--vscode-input-border, var(--vscode-widget-border, transparent));
+    border-radius: 4px;
+    font-family: inherit;
+    font-size: inherit;
+    outline: none;
+  }
+  textarea {
+    min-height: 110px;
+    resize: vertical;
+    font-family: var(--vscode-editor-font-family);
+    font-size: var(--vscode-editor-font-size);
+    line-height: 1.4;
+  }
+  input::placeholder, textarea::placeholder { color: var(--vscode-input-placeholderForeground); }
+  input:focus, textarea:focus { border-color: var(--vscode-focusBorder); }
+  .row { display: flex; gap: 8px; }
+  button {
+    font-family: inherit;
+    font-size: inherit;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 6px 12px;
+    cursor: pointer;
+    color: var(--vscode-button-foreground);
+    background: var(--vscode-button-background);
+  }
+  button:hover { background: var(--vscode-button-hoverBackground); }
+  button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+  button.primary { flex: 1; }
+  button.secondary {
+    flex: 1;
+    color: var(--vscode-button-secondaryForeground);
+    background: var(--vscode-button-secondaryBackground);
+  }
+  button.secondary:hover { background: var(--vscode-button-secondaryHoverBackground); }
+  button.ghost {
+    padding: 2px 8px;
+    font-size: 0.9em;
+    color: var(--vscode-textLink-foreground);
+    background: transparent;
+  }
+  button.ghost:hover { background: var(--vscode-toolbar-hoverBackground); }
+  button.ghost.danger { color: var(--vscode-errorForeground); }
+  .status { min-height: 16px; font-size: 0.85em; color: var(--vscode-descriptionForeground); }
+  .status.ok { color: var(--vscode-testing-iconPassed, #3fb950); }
+  .status.err { color: var(--vscode-errorForeground); }
+  .section-head {
+    display: flex; align-items: center; justify-content: space-between;
+    margin: 18px 0 8px;
+    font-size: 0.8em; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--vscode-descriptionForeground);
+  }
+  .count {
+    padding: 0 6px; border-radius: 10px;
+    color: var(--vscode-badge-foreground); background: var(--vscode-badge-background);
+  }
+  ul { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  li {
+    padding: 8px 10px;
+    border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, transparent));
+    border-radius: 6px;
+    background: var(--vscode-editorWidget-background, transparent);
+  }
+  li:hover { background: var(--vscode-list-hoverBackground); }
+  .title { font-weight: 600; word-break: break-word; }
+  .meta { margin-top: 2px; font-size: 0.8em; color: var(--vscode-descriptionForeground); }
+  .snippet {
+    margin-top: 6px; padding: 4px 6px; font-size: 0.85em; word-break: break-word;
+    font-family: var(--vscode-editor-font-family);
+    background: var(--vscode-textCodeBlock-background); border-radius: 4px;
+  }
+  .actions { display: flex; gap: 4px; margin-top: 6px; margin-left: -8px; }
+  .empty { padding: 16px 0; text-align: center; color: var(--vscode-descriptionForeground); }
+</style>
+</head>
+<body>
+  <div class="composer">
+    <input id="title" type="text" placeholder="Title (optional)" />
+    <textarea id="content" placeholder="Paste raw text here…"></textarea>
+    <div class="row">
+      <button id="save" class="primary">Save</button>
+      <button id="upload" class="secondary">Upload .txt</button>
+    </div>
+    <div id="status" class="status"></div>
+  </div>
+
+  <div class="section-head"><span>Saved</span><span id="count" class="count">0</span></div>
+  <input id="search" type="search" placeholder="Search saved text…" />
+  <ul id="list"></ul>
+  <div id="empty" class="empty" hidden>Nothing saved yet.</div>
+
+<script nonce="${nonce}">
+(function () {
+  var vscode = acquireVsCodeApi();
+  var $ = function (id) { return document.getElementById(id); };
+  var titleEl = $('title'), contentEl = $('content'), listEl = $('list'),
+      emptyEl = $('empty'), searchEl = $('search'), statusEl = $('status'), countEl = $('count');
+  var statusTimer;
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = 'status ' + (cls || '');
+    clearTimeout(statusTimer);
+    if (text) statusTimer = setTimeout(function () { setStatus(''); }, 2500);
+  }
+
+  $('save').addEventListener('click', function () {
+    if (!contentEl.value.trim()) { setStatus('Enter some text first.', 'err'); return; }
+    vscode.postMessage({ type: 'save', title: titleEl.value, content: contentEl.value });
+  });
+  $('upload').addEventListener('click', function () { vscode.postMessage({ type: 'upload' }); });
+
+  var searchTimer;
+  searchEl.addEventListener('input', function () {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(function () {
+      vscode.postMessage({ type: 'search', query: searchEl.value });
+    }, 200);
+  });
+
+  function ghost(label, cls, onClick) {
+    var b = document.createElement('button');
+    b.textContent = label;
+    b.className = 'ghost ' + cls;
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function div(cls, text) {
+    var d = document.createElement('div');
+    d.className = cls;
+    d.textContent = text;
+    return d;
+  }
+
+  function formatSize(n) { return n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB'; }
+
+  function render(items) {
+    listEl.textContent = '';
+    countEl.textContent = String(items.length);
+    emptyEl.hidden = items.length > 0;
+    emptyEl.textContent = searchEl.value ? 'No matches.' : 'Nothing saved yet.';
+    items.forEach(function (item) {
+      var li = document.createElement('li');
+      li.appendChild(div('title', item.title));
+      li.appendChild(div('meta',
+        new Date(item.createdAt).toLocaleString() + ' · ' + formatSize(item.size) + ' · ' + item.source));
+      if (item.snippet) li.appendChild(div('snippet', item.snippet));
+      var actions = document.createElement('div');
+      actions.className = 'actions';
+      actions.appendChild(ghost('Open', '', function () { vscode.postMessage({ type: 'open', id: item.id }); }));
+      actions.appendChild(ghost('Delete', 'danger', function () { vscode.postMessage({ type: 'delete', id: item.id }); }));
+      li.appendChild(actions);
+      listEl.appendChild(li);
+    });
+  }
+
+  window.addEventListener('message', function (e) {
+    var msg = e.data;
+    if (msg.type === 'items') render(msg.items);
+    if (msg.type === 'saved') {
+      titleEl.value = '';
+      contentEl.value = '';
+      setStatus('Saved ✓', 'ok');
+    }
+  });
+
+  vscode.postMessage({ type: 'ready' });
+})();
+</script>
+</body>
+</html>`;
+}
+
+module.exports = { getHtml };

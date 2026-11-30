@@ -1,0 +1,73 @@
+{
+  "name": "dev-assist",
+  "displayName": "DevAssist",
+  "description": "Upload .txt files or paste raw text and save it locally inside VS Code. List, open, search and delete saved items.",
+  "version": "0.1.0",
+  "publisher": "GLUR-DEV",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/GLUR-DEV/DevAssist.git"
+  },
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "devAssist",
+          "title": "DevAssist",
+          "icon": "placeholder.svg"
+        }
+      ]
+    },
+    "views": {
+      "devAssist": [
+        {
+          "type": "webview",
+          "id": "devAssist.sidebar",
+          "name": "Saved Text"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "devAssist.addFromFile",
+        "title": "Add Text from .txt File",
+        "category": "DevAssist"
+      },
+      {
+        "command": "devAssist.addFromClipboard",
+        "title": "Add Text from Clipboard",
+        "category": "DevAssist"
+      },
+      {
+        "command": "devAssist.list",
+        "title": "List / Open Saved Text",
+        "category": "DevAssist"
+      },
+      {
+        "command": "devAssist.search",
+        "title": "Search Saved Text",
+        "category": "DevAssist"
+      },
+      {
+        "command": "devAssist.delete",
+        "title": "Delete Saved Text",
+        "category": "DevAssist"
+      }
+    ]
+  },
+  "scripts": {
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.80.0",
+    "@vscode/vsce": "^3.0.0"
+  }
+}
