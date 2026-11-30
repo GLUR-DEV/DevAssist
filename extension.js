@@ -3,6 +3,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { getHtml } = require('./webview');
+const { SCOPES, findRepoRoot, captureChanges } = require('./git');
+const gemini = require('./gemini');
 
 /* ---------------------------- Storage layer ---------------------------- */
 // Each saved item = <id>.txt (content) + an entry in index.json (metadata).
@@ -105,6 +107,144 @@ function listPresets(presetsDir) {
 const API_KEY_SECRET = 'devAssist.apiKey';
 const MODEL_KEY = 'devAssist.model';
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+const BASE_BRANCH_KEY = 'devAssist.baseBranch';
+const SCOPE_KEY = 'devAssist.diffScope';
+const CAPTURE_KEY = 'devAssist.captureMode';
+const DEFAULTS = { baseBranch: 'main', diffScope: 'uncommittedNoUntracked', captureMode: 'onRun' };
+const CAPTURE_MODES = ['onRun', 'live'];
+const LARGE_DIFF = 500 * 1024; // ask before sending diffs bigger than this
+
+function getSettings(context) {
+  const g = (k, d) => context.globalState.get(k, d);
+  return {
+    model: g(MODEL_KEY, DEFAULT_MODEL),
+    baseBranch: g(BASE_BRANCH_KEY, DEFAULTS.baseBranch),
+    diffScope: g(SCOPE_KEY, DEFAULTS.diffScope),
+    captureMode: g(CAPTURE_KEY, DEFAULTS.captureMode)
+  };
+}
+
+function workspaceDir() {
+  const f = vscode.workspace.workspaceFolders;
+  return f && f.length ? f[0].uri.fsPath : null;
+}
+
+/* ------------------------- Git change memory -------------------------- */
+// Holds the last captured changes. In "live" mode it is kept up to date by a
+// file watcher; in "onRun" mode it is refreshed right before a preset runs.
+class ChangeMemory {
+  constructor(context, onChange) {
+    this.context = context;
+    this.onChange = onChange;
+    this.snapshot = null; // result of captureChanges, or { error }
+    this.watcher = undefined;
+    this.timer = undefined;
+  }
+
+  async capture() {
+    const s = getSettings(this.context);
+    try {
+      this.snapshot = await captureChanges(workspaceDir(), { scope: s.diffScope, baseBranch: s.baseBranch });
+    } catch (err) {
+      const root = await findRepoRoot(workspaceDir());
+      this.snapshot = { inRepo: !!root, root, error: err.message };
+    }
+    this.onChange();
+    return this.snapshot;
+  }
+
+  applyMode() {
+    const live = getSettings(this.context).captureMode === 'live';
+    if (live && !this.watcher) {
+      this.watcher = vscode.workspace.createFileSystemWatcher('**/*');
+      const schedule = () => {
+        clearTimeout(this.timer);
+        this.timer = setTimeout(() => this.capture(), 1000);
+      };
+      this.watcher.onDidChange(schedule);
+      this.watcher.onDidCreate(schedule);
+      this.watcher.onDidDelete(schedule);
+    } else if (!live && this.watcher) {
+      this.watcher.dispose();
+      this.watcher = undefined;
+      clearTimeout(this.timer);
+    }
+    return this.capture();
+  }
+
+  dispose() {
+    if (this.watcher) this.watcher.dispose();
+    clearTimeout(this.timer);
+  }
+
+  // Short status line for the sidebar.
+  status() {
+    const s = this.snapshot;
+    const mode = getSettings(this.context).captureMode === 'live' ? 'live' : 'captured on Run';
+    if (!s) return { inRepo: false, text: 'Checking for a git repository…' };
+    if (!s.inRepo) return { inRepo: false, text: 'Not a git repository — presets run without change context.' };
+    if (s.error) return { inRepo: true, text: 'Git repository · ' + s.error };
+    const vs = s.scope === 'branch' ? `vs ${s.base}` : 'uncommitted';
+    return { inRepo: true, text: `Git repository · ${s.branch || '(no branch)'} · ${s.files} changed file(s) ${vs} · ${mode}` };
+  }
+}
+
+function buildPrompt(presetText, snap) {
+  let prompt = presetText.trim() +
+    '\n\nRespond in plain text only. Do not wrap the answer in code fences and do not produce files or attachments.';
+  if (snap && snap.inRepo && snap.diff) {
+    const what = snap.scope === 'branch'
+      ? `all changes on the current branch (${snap.branch}) compared to ${snap.base}, including uncommitted changes`
+      : 'the uncommitted local changes compared to the latest commit';
+    prompt += `\n\n--- CONTEXT: ${what}, as a unified git diff ---\n` + snap.diff;
+  }
+  return prompt;
+}
+
+async function runPreset(context, memory, presetsDir, preset) {
+  const apiKey = await context.secrets.get(API_KEY_SECRET);
+  if (!apiKey) {
+    const pick = await vscode.window.showWarningMessage('DevAssist: set your API key first.', 'Open Settings');
+    if (pick) vscode.commands.executeCommand('devAssist.openSettings');
+    return;
+  }
+  const settings = getSettings(context);
+  const presetText = fs.readFileSync(path.join(presetsDir, preset.id), 'utf8');
+
+  const snap = settings.captureMode === 'live' && memory.snapshot ? memory.snapshot : await memory.capture();
+  if (snap.error) {
+    const pick = await vscode.window.showWarningMessage(`DevAssist: could not read git changes — ${snap.error}`, 'Run without changes');
+    if (!pick) return;
+  } else if (!snap.inRepo || !snap.diff) {
+    const why = !snap.inRepo ? 'This folder is not a git repository' : 'No changes were found';
+    const pick = await vscode.window.showWarningMessage(`DevAssist: ${why}. Run "${preset.title}" without change context?`, 'Run anyway');
+    if (!pick) return;
+  }
+
+  const prompt = buildPrompt(presetText, snap.error ? null : snap);
+  const bytes = Buffer.byteLength(prompt);
+  if (bytes > LARGE_DIFF) {
+    const pick = await vscode.window.showWarningMessage(
+      `DevAssist: this request is ${(bytes / 1024).toFixed(0)} KB. Send it to ${settings.model} anyway?`,
+      { modal: true },
+      'Send'
+    );
+    if (pick !== 'Send') return;
+  }
+
+  let output;
+  try {
+    output = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `DevAssist: running "${preset.title}" on ${settings.model}…`, cancellable: true },
+      (_p, token) => gemini.generate({ apiKey, model: settings.model, prompt, token })
+    );
+  } catch (err) {
+    vscode.window.showErrorMessage(`DevAssist: ${err.message}`);
+    return;
+  }
+  const doc = await vscode.workspace.openTextDocument({ content: output, language: 'plaintext' });
+  await vscode.window.showTextDocument(doc, { preview: false });
+}
 
 /* ------------------------------ Helpers -------------------------------- */
 function titleFromText(text) {
@@ -183,6 +323,8 @@ class SidebarProvider {
     this.view = undefined;
     this.lastQuery = '';
     this.presetsDir = path.join(context.extensionPath, 'presets');
+    this.memory = new ChangeMemory(context, () => this.refresh());
+    context.subscriptions.push(this.memory);
   }
 
   async openSettings() {
@@ -190,8 +332,7 @@ class SidebarProvider {
     await vscode.commands.executeCommand('devAssist.sidebar.focus');
     if (!this.view) return;
     const apiKey = (await this.context.secrets.get(API_KEY_SECRET)) || '';
-    const model = this.context.globalState.get(MODEL_KEY, DEFAULT_MODEL);
-    this.view.webview.postMessage({ type: 'showSettings', apiKey, model });
+    this.view.webview.postMessage({ type: 'showSettings', apiKey, ...getSettings(this.context) });
   }
 
   resolveWebviewView(view) {
@@ -203,6 +344,7 @@ class SidebarProvider {
       switch (msg.type) {
         case 'ready':
           this.refresh();
+          if (!this.memory.snapshot) this.memory.applyMode();
           break;
         case 'save': {
           const text = String(msg.content || '');
@@ -238,12 +380,21 @@ class SidebarProvider {
           await vscode.window.showTextDocument(doc, { preview: false });
           break;
         }
+        case 'runPreset': {
+          const preset = listPresets(this.presetsDir).find((p) => p.id === msg.id);
+          if (preset) await runPreset(this.context, this.memory, this.presetsDir, preset);
+          break;
+        }
         case 'saveSettings': {
           const apiKey = String(msg.apiKey || '');
           const model = String(msg.model || '').trim() || DEFAULT_MODEL;
           if (apiKey) await this.context.secrets.store(API_KEY_SECRET, apiKey);
           else await this.context.secrets.delete(API_KEY_SECRET);
           await this.context.globalState.update(MODEL_KEY, model);
+          await this.context.globalState.update(BASE_BRANCH_KEY, String(msg.baseBranch || '').trim() || DEFAULTS.baseBranch);
+          await this.context.globalState.update(SCOPE_KEY, SCOPES.includes(msg.diffScope) ? msg.diffScope : DEFAULTS.diffScope);
+          await this.context.globalState.update(CAPTURE_KEY, CAPTURE_MODES.includes(msg.captureMode) ? msg.captureMode : DEFAULTS.captureMode);
+          this.memory.applyMode();
           this.view.webview.postMessage({ type: 'settingsSaved' });
           break;
         }
@@ -261,7 +412,8 @@ class SidebarProvider {
     this.view.webview.postMessage({
       type: 'items',
       items: this.store.search(this.lastQuery),
-      presets: listPresets(this.presetsDir)
+      presets: listPresets(this.presetsDir),
+      git: this.memory.status()
     });
   }
 }
@@ -275,6 +427,8 @@ function activate(context) {
     vscode.window.registerWebviewViewProvider('devAssist.sidebar', sidebar),
 
     vscode.commands.registerCommand('devAssist.openSettings', () => sidebar.openSettings()),
+
+    vscode.workspace.onDidChangeWorkspaceFolders(() => sidebar.memory.capture()),
 
     vscode.commands.registerCommand('devAssist.addFromFile', async () => {
       await addFromFiles(store);

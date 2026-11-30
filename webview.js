@@ -19,7 +19,7 @@ function getHtml(cspSource) {
     font-size: var(--vscode-font-size);
   }
   .composer { display: flex; flex-direction: column; gap: 8px; }
-  input, textarea {
+  input, textarea, select {
     width: 100%;
     padding: 6px 8px;
     color: var(--vscode-input-foreground);
@@ -100,6 +100,15 @@ function getHtml(cspSource) {
   .settings h2 { margin: 0 0 4px; font-size: 1.1em; }
   .settings label { display: flex; flex-direction: column; gap: 4px; font-size: 0.9em; }
   input.invalid { border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground)); }
+  .gitstatus {
+    margin-top: 10px; padding: 6px 8px; border-radius: 4px; font-size: 0.85em; word-break: break-word;
+    color: var(--vscode-descriptionForeground);
+    background: var(--vscode-textCodeBlock-background);
+  }
+  .gitstatus .dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%;
+    background: var(--vscode-disabledForeground, #888); }
+  .gitstatus.repo .dot { background: var(--vscode-testing-iconPassed, #3fb950); }
+  .hint { font-size: 0.8em; color: var(--vscode-descriptionForeground); }
   .empty { padding: 16px 0; text-align: center; color: var(--vscode-descriptionForeground); }
 </style>
 </head>
@@ -111,6 +120,23 @@ function getHtml(cspSource) {
     </label>
     <label>Model
       <input id="model" type="text" spellcheck="false" placeholder="gemini-3.5-flash-lite" />
+    </label>
+    <label>Changes to send with a preset
+      <select id="diffScope">
+        <option value="uncommittedNoUntracked">Uncommitted changes (tracked files only)</option>
+        <option value="uncommitted">Uncommitted changes + new untracked files</option>
+        <option value="branch">Everything vs base branch (commits + uncommitted + untracked)</option>
+      </select>
+    </label>
+    <label>Base branch
+      <input id="baseBranch" type="text" spellcheck="false" placeholder="main" />
+      <span class="hint">Used by "Everything vs base branch".</span>
+    </label>
+    <label>Capture changes
+      <select id="captureMode">
+        <option value="onRun">When a preset is run</option>
+        <option value="live">Live (watch files for changes)</option>
+      </select>
     </label>
     <div class="row">
       <button id="saveSettings" class="primary">Save</button>
@@ -128,6 +154,8 @@ function getHtml(cspSource) {
     </div>
     <div id="status" class="status"></div>
   </div>
+
+  <div id="gitstatus" class="gitstatus"><span class="dot"></span><span id="gittext">Checking for a git repository…</span></div>
 
   <div class="section-head"><span>Saved</span><span id="count" class="count">0</span></div>
   <input id="search" type="search" placeholder="Search saved text…" />
@@ -224,6 +252,7 @@ function getHtml(cspSource) {
       li.appendChild(div('meta', formatSize(p.size) + ' · preset'));
       var actions = document.createElement('div');
       actions.className = 'actions';
+      actions.appendChild(ghost('Run', '', function () { vscode.postMessage({ type: 'runPreset', id: p.id }); }));
       actions.appendChild(ghost('Open', '', function () { vscode.postMessage({ type: 'openPreset', id: p.id }); }));
       li.appendChild(actions);
       ul.appendChild(li);
@@ -235,16 +264,33 @@ function getHtml(cspSource) {
     $('main').hidden = show;
   }
   $('saveSettings').addEventListener('click', function () {
-    vscode.postMessage({ type: 'saveSettings', apiKey: $('apiKey').value, model: $('model').value });
+    vscode.postMessage({
+      type: 'saveSettings',
+      apiKey: $('apiKey').value,
+      model: $('model').value,
+      baseBranch: $('baseBranch').value,
+      diffScope: $('diffScope').value,
+      captureMode: $('captureMode').value
+    });
   });
   $('cancelSettings').addEventListener('click', function () { showSettings(false); });
 
   window.addEventListener('message', function (e) {
     var msg = e.data;
-    if (msg.type === 'items') { render(msg.items); renderPresets(msg.presets || []); }
+    if (msg.type === 'items') {
+      render(msg.items);
+      renderPresets(msg.presets || []);
+      if (msg.git) {
+        $('gittext').textContent = msg.git.text;
+        $('gitstatus').className = 'gitstatus' + (msg.git.inRepo ? ' repo' : '');
+      }
+    }
     if (msg.type === 'showSettings') {
       $('apiKey').value = msg.apiKey || '';
       $('model').value = msg.model || 'gemini-3.5-flash-lite';
+      $('baseBranch').value = msg.baseBranch || 'main';
+      $('diffScope').value = msg.diffScope || 'uncommittedNoUntracked';
+      $('captureMode').value = msg.captureMode || 'onRun';
       showSettings(true);
       $('apiKey').focus();
     }
