@@ -81,6 +81,31 @@ class Store {
   }
 }
 
+/* ------------------------------ Presets -------------------------------- */
+// Read-only prompts shipped with the extension in <extension>/presets/*.txt.
+// The file name (without .txt) is used as the title.
+function listPresets(presetsDir) {
+  let files = [];
+  try {
+    files = fs.readdirSync(presetsDir).filter((f) => f.toLowerCase().endsWith('.txt'));
+  } catch {
+    return [];
+  }
+  return files
+    .map((f) => {
+      const full = path.join(presetsDir, f);
+      let size = 0;
+      try { size = fs.statSync(full).size; } catch { /* ignore */ }
+      return { id: f, title: path.basename(f, path.extname(f)), size };
+    })
+    .sort((a, b) => a.title.localeCompare(b.title));
+}
+
+/* ------------------------------ Settings ------------------------------- */
+const API_KEY_SECRET = 'devAssist.apiKey';
+const MODEL_KEY = 'devAssist.model';
+const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+
 /* ------------------------------ Helpers -------------------------------- */
 function titleFromText(text) {
   const firstLine = text.trim().split(/\r?\n/)[0] || 'Untitled';
@@ -131,11 +156,12 @@ async function addFromClipboard(store) {
     return false;
   }
   const title = await vscode.window.showInputBox({
-    prompt: 'Title for this saved text',
-    value: titleFromText(text)
+    prompt: 'Title for this saved text (required)',
+    value: titleFromText(text),
+    validateInput: (v) => (v.trim() ? undefined : 'A title is required.')
   });
   if (title === undefined) return false; // cancelled
-  store.add(title.trim() || titleFromText(text), text, 'paste');
+  store.add(title.trim(), text, 'paste');
   vscode.window.showInformationMessage('DevAssist: saved clipboard text.');
   return true;
 }
@@ -156,6 +182,16 @@ class SidebarProvider {
     this.store = store;
     this.view = undefined;
     this.lastQuery = '';
+    this.presetsDir = path.join(context.extensionPath, 'presets');
+  }
+
+  async openSettings() {
+    // Make sure the sidebar is visible, then show the settings form inside it.
+    await vscode.commands.executeCommand('devAssist.sidebar.focus');
+    if (!this.view) return;
+    const apiKey = (await this.context.secrets.get(API_KEY_SECRET)) || '';
+    const model = this.context.globalState.get(MODEL_KEY, DEFAULT_MODEL);
+    this.view.webview.postMessage({ type: 'showSettings', apiKey, model });
   }
 
   resolveWebviewView(view) {
@@ -174,7 +210,11 @@ class SidebarProvider {
             vscode.window.showWarningMessage('DevAssist: there is no text to save.');
             return;
           }
-          const title = String(msg.title || '').trim() || titleFromText(text);
+          const title = String(msg.title || '').trim();
+          if (!title) {
+            vscode.window.showWarningMessage('DevAssist: a title is required.');
+            return;
+          }
           this.store.add(title, text, 'paste');
           this.view.webview.postMessage({ type: 'saved' });
           this.refresh();
@@ -191,6 +231,22 @@ class SidebarProvider {
         case 'open':
           await openItem(this.store, msg.id);
           break;
+        case 'openPreset': {
+          const preset = listPresets(this.presetsDir).find((p) => p.id === msg.id);
+          if (!preset) return;
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(this.presetsDir, preset.id)));
+          await vscode.window.showTextDocument(doc, { preview: false });
+          break;
+        }
+        case 'saveSettings': {
+          const apiKey = String(msg.apiKey || '');
+          const model = String(msg.model || '').trim() || DEFAULT_MODEL;
+          if (apiKey) await this.context.secrets.store(API_KEY_SECRET, apiKey);
+          else await this.context.secrets.delete(API_KEY_SECRET);
+          await this.context.globalState.update(MODEL_KEY, model);
+          this.view.webview.postMessage({ type: 'settingsSaved' });
+          break;
+        }
         case 'delete': {
           const item = this.store.list().find((i) => i.id === msg.id);
           if (item && (await confirmAndDelete(this.store, item))) this.refresh();
@@ -204,7 +260,8 @@ class SidebarProvider {
     if (!this.view) return;
     this.view.webview.postMessage({
       type: 'items',
-      items: this.store.search(this.lastQuery)
+      items: this.store.search(this.lastQuery),
+      presets: listPresets(this.presetsDir)
     });
   }
 }
@@ -216,6 +273,8 @@ function activate(context) {
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider('devAssist.sidebar', sidebar),
+
+    vscode.commands.registerCommand('devAssist.openSettings', () => sidebar.openSettings()),
 
     vscode.commands.registerCommand('devAssist.addFromFile', async () => {
       await addFromFiles(store);

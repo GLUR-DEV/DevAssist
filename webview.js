@@ -96,12 +96,31 @@ function getHtml(cspSource) {
     background: var(--vscode-textCodeBlock-background); border-radius: 4px;
   }
   .actions { display: flex; gap: 4px; margin-top: 6px; margin-left: -8px; }
+  .settings { display: flex; flex-direction: column; gap: 8px; }
+  .settings h2 { margin: 0 0 4px; font-size: 1.1em; }
+  .settings label { display: flex; flex-direction: column; gap: 4px; font-size: 0.9em; }
+  input.invalid { border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground)); }
   .empty { padding: 16px 0; text-align: center; color: var(--vscode-descriptionForeground); }
 </style>
 </head>
 <body>
+  <div id="settings" class="settings" hidden>
+    <h2>Settings</h2>
+    <label>API key
+      <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="Enter your API key" />
+    </label>
+    <label>Model
+      <input id="model" type="text" spellcheck="false" placeholder="gemini-3.5-flash-lite" />
+    </label>
+    <div class="row">
+      <button id="saveSettings" class="primary">Save</button>
+      <button id="cancelSettings" class="secondary">Cancel</button>
+    </div>
+  </div>
+
+  <div id="main">
   <div class="composer">
-    <input id="title" type="text" placeholder="Title (optional)" />
+    <input id="title" type="text" placeholder="Title (required)" />
     <textarea id="content" placeholder="Paste raw text here…"></textarea>
     <div class="row">
       <button id="save" class="primary">Save</button>
@@ -114,6 +133,11 @@ function getHtml(cspSource) {
   <input id="search" type="search" placeholder="Search saved text…" />
   <ul id="list"></ul>
   <div id="empty" class="empty" hidden>Nothing saved yet.</div>
+
+  <div class="section-head"><span>Preset</span><span id="presetCount" class="count">0</span></div>
+  <ul id="presetList"></ul>
+  <div id="presetEmpty" class="empty" hidden>No presets found.</div>
+  </div>
 
 <script nonce="${nonce}">
 (function () {
@@ -130,7 +154,15 @@ function getHtml(cspSource) {
     if (text) statusTimer = setTimeout(function () { setStatus(''); }, 2500);
   }
 
+  titleEl.addEventListener('input', function () { titleEl.classList.remove('invalid'); });
+
   $('save').addEventListener('click', function () {
+    if (!titleEl.value.trim()) {
+      titleEl.classList.add('invalid');
+      titleEl.focus();
+      setStatus('A title is required.', 'err');
+      return;
+    }
     if (!contentEl.value.trim()) { setStatus('Enter some text first.', 'err'); return; }
     vscode.postMessage({ type: 'save', title: titleEl.value, content: contentEl.value });
   });
@@ -181,9 +213,45 @@ function getHtml(cspSource) {
     });
   }
 
+  function renderPresets(presets) {
+    var ul = $('presetList');
+    ul.textContent = '';
+    $('presetCount').textContent = String(presets.length);
+    $('presetEmpty').hidden = presets.length > 0;
+    presets.forEach(function (p) {
+      var li = document.createElement('li');
+      li.appendChild(div('title', p.title));
+      li.appendChild(div('meta', formatSize(p.size) + ' · preset'));
+      var actions = document.createElement('div');
+      actions.className = 'actions';
+      actions.appendChild(ghost('Open', '', function () { vscode.postMessage({ type: 'openPreset', id: p.id }); }));
+      li.appendChild(actions);
+      ul.appendChild(li);
+    });
+  }
+
+  function showSettings(show) {
+    $('settings').hidden = !show;
+    $('main').hidden = show;
+  }
+  $('saveSettings').addEventListener('click', function () {
+    vscode.postMessage({ type: 'saveSettings', apiKey: $('apiKey').value, model: $('model').value });
+  });
+  $('cancelSettings').addEventListener('click', function () { showSettings(false); });
+
   window.addEventListener('message', function (e) {
     var msg = e.data;
-    if (msg.type === 'items') render(msg.items);
+    if (msg.type === 'items') { render(msg.items); renderPresets(msg.presets || []); }
+    if (msg.type === 'showSettings') {
+      $('apiKey').value = msg.apiKey || '';
+      $('model').value = msg.model || 'gemini-3.5-flash-lite';
+      showSettings(true);
+      $('apiKey').focus();
+    }
+    if (msg.type === 'settingsSaved') {
+      showSettings(false);
+      setStatus('Settings saved ✓', 'ok');
+    }
     if (msg.type === 'saved') {
       titleEl.value = '';
       contentEl.value = '';
