@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { getHtml } = require('./webview');
-const { SCOPES, findRepoRoot, captureChanges } = require('./git');
+const { SCOPES, findRepoRoot, captureChanges, previousVersion, githubRepo } = require('./git');
 const gemini = require('./gemini');
 
 /* ---------------------------- Storage layer ---------------------------- */
@@ -189,6 +189,52 @@ class ChangeMemory {
   }
 }
 
+const CHANGELOG_PRESET = 'GenerateChangelog.txt';
+
+// Reads "version" from package.json in the repo root (or the workspace folder).
+async function detectVersion() {
+  const dir = workspaceDir();
+  if (!dir) return '';
+  const root = (await findRepoRoot(dir)) || dir;
+  try {
+    const v = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+    return typeof v === 'string' ? v : '';
+  } catch {
+    return '';
+  }
+}
+
+// Changelog prompt: metadata lines, the preset text, then the diff after "## Git diff".
+function buildChangelogPrompt(presetText, snap, meta) {
+  const lines = [`Version: ${meta.version}`, `Date: ${meta.date}`];
+  if (meta.previous) lines.push(`Previous: ${meta.previous}`);
+  if (meta.repo) lines.push(`Repo: ${meta.repo}`);
+  let body = presetText.trim();
+  if (!/^## Git diff\s*$/m.test(body)) body += '\n\n## Git diff';
+  return lines.join('\n') + '\n\n' + body + '\n' + snap.diff;
+}
+
+// Splits "===FILE: name===" blocks (ending at the next marker or ===END===). [] when none.
+function splitFiles(text) {
+  const re = /^===FILE:\s*(.+?)\s*===\s*$/gm;
+  const marks = [];
+  let m;
+  while ((m = re.exec(text))) marks.push({ name: m[1], start: m.index, bodyStart: re.lastIndex });
+  return marks.map((mk, i) => {
+    let end = i + 1 < marks.length ? marks[i + 1].start : text.length;
+    const endMark = text.slice(mk.bodyStart, end).search(/^===END===\s*$/m);
+    if (endMark !== -1) end = mk.bodyStart + endMark;
+    const name = path.basename(mk.name).replace(/[^0-9A-Za-z._-]/g, '_') || `file${i + 1}.md`;
+    return { name, content: text.slice(mk.bodyStart, end).trim() + '\n' };
+  });
+}
+
+function localDate() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
 function buildPrompt(presetText, snap) {
   let prompt = presetText.trim() +
     '\n\nRespond in plain text only. Do not wrap the answer in code fences and do not produce files or attachments.';
@@ -201,7 +247,13 @@ function buildPrompt(presetText, snap) {
   return prompt;
 }
 
-async function runPreset(context, memory, presetsDir, preset) {
+async function runPreset(context, memory, presetsDir, preset, version) {
+  const isChangelog = preset.id === CHANGELOG_PRESET;
+  version = String(version || '').trim().replace(/^v/i, '');
+  if (isChangelog && !version) {
+    vscode.window.showWarningMessage('DevAssist: enter a version number before generating a changelog.');
+    return;
+  }
   const apiKey = await context.secrets.get(API_KEY_SECRET);
   if (!apiKey) {
     const pick = await vscode.window.showWarningMessage('DevAssist: set your API key first.', 'Open Settings');
@@ -212,7 +264,12 @@ async function runPreset(context, memory, presetsDir, preset) {
   const presetText = fs.readFileSync(path.join(presetsDir, preset.id), 'utf8');
 
   const snap = settings.captureMode === 'live' && memory.snapshot ? memory.snapshot : await memory.capture();
-  if (snap.error) {
+  if (isChangelog) {
+    // A changelog is generated from the diff, so it can't run without one.
+    if (!snap.inRepo) return vscode.window.showWarningMessage('DevAssist: open a git repository to generate a changelog.');
+    if (snap.error) return vscode.window.showWarningMessage(`DevAssist: could not read git changes — ${snap.error}`);
+    if (!snap.diff) return vscode.window.showWarningMessage('DevAssist: no changes were found to build a changelog from.');
+  } else if (snap.error) {
     const pick = await vscode.window.showWarningMessage(`DevAssist: could not read git changes — ${snap.error}`, 'Run without changes');
     if (!pick) return;
   } else if (!snap.inRepo || !snap.diff) {
@@ -221,7 +278,14 @@ async function runPreset(context, memory, presetsDir, preset) {
     if (!pick) return;
   }
 
-  const prompt = buildPrompt(presetText, snap.error ? null : snap);
+  const prompt = isChangelog
+    ? buildChangelogPrompt(presetText, snap, {
+        version,
+        date: localDate(),
+        previous: await previousVersion(snap.root, version),
+        repo: await githubRepo(snap.root)
+      })
+    : buildPrompt(presetText, snap.error ? null : snap);
   const bytes = Buffer.byteLength(prompt);
   if (bytes > LARGE_DIFF) {
     const pick = await vscode.window.showWarningMessage(
@@ -242,6 +306,39 @@ async function runPreset(context, memory, presetsDir, preset) {
     vscode.window.showErrorMessage(`DevAssist: ${err.message}`);
     return;
   }
+  if (isChangelog) {
+    // Save each ===FILE: name=== block to <repo>/output/v<version>/<name>, overwriting.
+    const files = splitFiles(output);
+    if (!files.length) {
+      vscode.window.showErrorMessage('DevAssist: the model did not return any ===FILE: blocks, so nothing was saved. The raw reply is open in a new tab.');
+      const raw = await vscode.workspace.openTextDocument({ content: output, language: 'plaintext' });
+      await vscode.window.showTextDocument(raw, { preview: false });
+      return;
+    }
+    const safe = version.replace(/[^0-9A-Za-z.+_-]/g, '_');
+    const outDir = path.join(snap.root, 'output', `v${safe}`);
+    const written = [];
+    try {
+      fs.mkdirSync(outDir, { recursive: true });
+      for (const f of files) {
+        const p = path.join(outDir, f.name);
+        fs.writeFileSync(p, f.content, 'utf8');
+        written.push(p);
+      }
+    } catch (err) {
+      vscode.window.showErrorMessage(`DevAssist: could not save to ${outDir}: ${err.message}`);
+      return;
+    }
+    for (const p of written) {
+      const d = await vscode.workspace.openTextDocument(vscode.Uri.file(p));
+      await vscode.window.showTextDocument(d, { preview: false });
+    }
+    vscode.window.showInformationMessage(
+      `DevAssist: saved ${files.map((f) => f.name).join(' and ')} to output/v${safe}/`
+    );
+    return;
+  }
+
   const doc = await vscode.workspace.openTextDocument({ content: output, language: 'plaintext' });
   await vscode.window.showTextDocument(doc, { preview: false });
 }
@@ -327,6 +424,10 @@ class SidebarProvider {
     context.subscriptions.push(this.memory);
   }
 
+  async sendVersion() {
+    if (this.view) this.view.webview.postMessage({ type: 'version', version: await detectVersion() });
+  }
+
   async openSettings() {
     // Make sure the sidebar is visible, then show the settings form inside it.
     await vscode.commands.executeCommand('devAssist.sidebar.focus');
@@ -345,6 +446,7 @@ class SidebarProvider {
         case 'ready':
           this.refresh();
           if (!this.memory.snapshot) this.memory.applyMode();
+          this.sendVersion();
           break;
         case 'save': {
           const text = String(msg.content || '');
@@ -382,7 +484,7 @@ class SidebarProvider {
         }
         case 'runPreset': {
           const preset = listPresets(this.presetsDir).find((p) => p.id === msg.id);
-          if (preset) await runPreset(this.context, this.memory, this.presetsDir, preset);
+          if (preset) await runPreset(this.context, this.memory, this.presetsDir, preset, msg.version);
           break;
         }
         case 'saveSettings': {
@@ -428,7 +530,10 @@ function activate(context) {
 
     vscode.commands.registerCommand('devAssist.openSettings', () => sidebar.openSettings()),
 
-    vscode.workspace.onDidChangeWorkspaceFolders(() => sidebar.memory.capture()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      sidebar.memory.capture();
+      sidebar.sendVersion();
+    }),
 
     vscode.commands.registerCommand('devAssist.addFromFile', async () => {
       await addFromFiles(store);

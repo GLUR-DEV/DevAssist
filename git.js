@@ -87,4 +87,27 @@ async function captureChanges(dir, { scope, baseBranch }) {
   return { inRepo: true, root, branch, base, scope, diff: diff.trim(), files };
 }
 
-module.exports = { SCOPES, findRepoRoot, captureChanges };
+// Latest semver tag (vX.Y.Z or X.Y.Z) that isn't `current`, without the leading v. '' if none.
+async function previousVersion(root, current) {
+  try {
+    const tags = (await git(root, ['tag', '--list', '--sort=-v:refname'])).split('\n').map((t) => t.trim());
+    for (const t of tags) {
+      const v = t.replace(/^v/i, '');
+      if (/^\d+\.\d+\.\d+/.test(v) && v !== current) return v;
+    }
+  } catch { /* no tags */ }
+  return '';
+}
+
+// "owner/name" from a GitHub origin remote, '' otherwise.
+async function githubRepo(root) {
+  try {
+    const url = (await git(root, ['remote', 'get-url', 'origin'])).trim();
+    const m = url.match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
+    return m ? `${m[1]}/${m[2]}` : '';
+  } catch {
+    return '';
+  }
+}
+
+module.exports = { SCOPES, findRepoRoot, captureChanges, previousVersion, githubRepo };

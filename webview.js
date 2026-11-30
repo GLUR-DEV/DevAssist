@@ -108,6 +108,7 @@ function getHtml(cspSource) {
   .gitstatus .dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%;
     background: var(--vscode-disabledForeground, #888); }
   .gitstatus.repo .dot { background: var(--vscode-testing-iconPassed, #3fb950); }
+  .version { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; font-size: 0.9em; }
   .hint { font-size: 0.8em; color: var(--vscode-descriptionForeground); }
   .empty { padding: 16px 0; text-align: center; color: var(--vscode-descriptionForeground); }
 </style>
@@ -156,6 +157,9 @@ function getHtml(cspSource) {
   </div>
 
   <div id="gitstatus" class="gitstatus"><span class="dot"></span><span id="gittext">Checking for a git repository…</span></div>
+  <label class="version">Version
+    <input id="version" type="text" spellcheck="false" placeholder="e.g. 0.4.0 (required for GenerateChangelog)" />
+  </label>
 
   <div class="section-head"><span>Saved</span><span id="count" class="count">0</span></div>
   <input id="search" type="search" placeholder="Search saved text…" />
@@ -183,6 +187,7 @@ function getHtml(cspSource) {
   }
 
   titleEl.addEventListener('input', function () { titleEl.classList.remove('invalid'); });
+  $('version').addEventListener('input', function () { $('version').classList.remove('invalid'); });
 
   $('save').addEventListener('click', function () {
     if (!titleEl.value.trim()) {
@@ -252,7 +257,16 @@ function getHtml(cspSource) {
       li.appendChild(div('meta', formatSize(p.size) + ' · preset'));
       var actions = document.createElement('div');
       actions.className = 'actions';
-      actions.appendChild(ghost('Run', '', function () { vscode.postMessage({ type: 'runPreset', id: p.id }); }));
+      actions.appendChild(ghost('Run', '', function () {
+        var versionEl = $('version');
+        if (p.id === 'GenerateChangelog.txt' && !versionEl.value.trim()) {
+          versionEl.classList.add('invalid');
+          versionEl.focus();
+          setStatus('A version number is required.', 'err');
+          return;
+        }
+        vscode.postMessage({ type: 'runPreset', id: p.id, version: versionEl.value });
+      }));
       actions.appendChild(ghost('Open', '', function () { vscode.postMessage({ type: 'openPreset', id: p.id }); }));
       li.appendChild(actions);
       ul.appendChild(li);
@@ -284,6 +298,10 @@ function getHtml(cspSource) {
         $('gittext').textContent = msg.git.text;
         $('gitstatus').className = 'gitstatus' + (msg.git.inRepo ? ' repo' : '');
       }
+    }
+    if (msg.type === 'version') {
+      $('version').value = msg.version || '';
+      $('version').classList.remove('invalid');
     }
     if (msg.type === 'showSettings') {
       $('apiKey').value = msg.apiKey || '';
