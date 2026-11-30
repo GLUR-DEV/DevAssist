@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const { getHtml } = require('./webview');
 const {
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
-  , pushState, tagTarget, remoteHasTag, createAndPushTag
+  , pushState, tagTarget, remoteHasTag, createAndPushTag, hasLocalChanges, headHash, commitFile, pushBranch, trackedFiles, readFileAt
 } = require('./git');
 const { PROVIDERS, getProvider, generate } = require('./providers');
 const { createRelease } = require('./github');
@@ -115,10 +115,19 @@ const MODELS_KEY = 'devAssist.models'; // { [providerId]: model }
 const CUSTOM_URL_KEY = 'devAssist.customBaseUrl';
 const AUTOTAG_KEY = 'devAssist.autoTag';
 const AUTORELEASE_KEY = 'devAssist.autoRelease';
+const RELEASE_TITLE_KEY = 'devAssist.releaseTitle'; // 'version' | 'commit'
+const RELEASE_TITLES = ['version', 'commit'];
+const AUTOREADME_KEY = 'devAssist.autoReadme';
 const apiKeySecret = (providerId) => `devAssist.apiKey.${providerId}`;
 const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'diff' | 'none' }
-const ATTACHMENT_TYPES = ['none', 'diff'];
+const ATTACHMENT_TYPES = ['none', 'diff', 'project'];
 const RELEASE_PRESET = 'Change&ReleaseLog.txt'; // needs a version and must return ===FILE: blocks
+const README_PRESET = 'UpdateReadMe.txt'; // gets the current README.md + the diff, returns the new README
+const CREATE_README_PRESET = 'CreateReadMe.txt'; // gets the whole project, returns a new README
+const PROJECT_MAX_FILE = 100 * 1024; // skip single files bigger than this
+const PROJECT_MAX_TOTAL = 400 * 1024; // stop adding file contents beyond this
+const PROJECT_SKIP_PATH = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|README\.md|LICENSE[^/]*)$|\.lock$|(^|\/)(node_modules|output)\//i;
+const PROJECT_SKIP_EXT = /\.(png|jpe?g|gif|webp|bmp|ico|icns|svg|woff2?|ttf|otf|eot|zip|gz|tgz|7z|rar|vsix|pdf|mp[34]|mov|wav|ogg|exe|dll|so|dylib|class|jar|min\.js|map)$/i;
 const LARGE_DIFF = 500 * 1024; // ask before sending requests bigger than this
 
 // Moves the pre-0.6 single API key / model over to the Gemini provider (runs once).
@@ -149,7 +158,13 @@ function getAiSettings(context) {
 
 function getAutomation(context) {
   const autoTag = !!context.globalState.get(AUTOTAG_KEY, false);
-  return { autoTag, autoRelease: autoTag && !!context.globalState.get(AUTORELEASE_KEY, false) };
+  const releaseTitle = context.globalState.get(RELEASE_TITLE_KEY, 'version');
+  return {
+    autoTag,
+    autoRelease: autoTag && !!context.globalState.get(AUTORELEASE_KEY, false),
+    releaseTitle: RELEASE_TITLES.includes(releaseTitle) ? releaseTitle : 'version',
+    autoReadme: autoTag && !!context.globalState.get(AUTOREADME_KEY, false)
+  };
 }
 
 function getAttachments(context) {
@@ -217,12 +232,104 @@ function buildPrompt(presetText, ctx) {
   meta.push(`Date: ${localDate()}`);
   if (ctx.previous) meta.push(`Previous: ${ctx.previous}`);
   if (ctx.repo) meta.push(`Repo: ${ctx.repo}`);
-  return meta.join('\n') + '\n\n' + body + '\n\n## Git diff\n' + ctx.diff;
+  let tail = '';
+  if (ctx.readme) tail += '\n\n=====BEGIN README=====\n' + ctx.readme.replace(/\s+$/, '') + '\n=====END README=====';
+  if (ctx.project) tail += '\n\n## Project files\n' + ctx.project;
+  if (ctx.diff !== undefined) tail += '\n\n## Git diff\n' + ctx.diff;
+  return meta.join('\n') + '\n\n' + body + tail;
 }
 
 async function openUntitled(text) {
   const doc = await vscode.workspace.openTextDocument({ content: text, language: 'plaintext' });
   await vscode.window.showTextDocument(doc, { preview: false });
+}
+
+// Asks before sending a very large request. Returns false when the person declines.
+async function confirmLarge(prompt, model) {
+  const bytes = Buffer.byteLength(prompt);
+  if (bytes <= LARGE_DIFF) return true;
+  const pick = await vscode.window.showWarningMessage(
+    `DevAssist: this request is ${(bytes / 1024).toFixed(0)} KB. Send it to ${model} anyway?`,
+    { modal: true },
+    'Send'
+  );
+  return pick === 'Send';
+}
+
+// Models sometimes wrap the whole README in a ```markdown fence even when told not to.
+function stripOuterFence(text) {
+  const t = text.trim();
+  const m = /^```(?:markdown|md)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/.exec(t);
+  return m ? m[1] : t;
+}
+
+// Collects the project's git-tracked text files into one prompt section.
+// `ref` = a commit hash, or null for the working tree. Lockfiles, binaries, README.md and
+// oversized files are listed but their contents are left out.
+async function collectProject(root, ref) {
+  const all = (await trackedFiles(root, ref)).sort((a, b) => a.path.localeCompare(b.path));
+  const wanted = all
+    .filter((f) => !PROJECT_SKIP_PATH.test(f.path) && !PROJECT_SKIP_EXT.test(f.path) && f.size <= PROJECT_MAX_FILE)
+    .sort((a, b) => (b.path === 'package.json') - (a.path === 'package.json') || a.size - b.size);
+  const included = new Map();
+  let total = 0;
+  for (const f of wanted) {
+    if (total + f.size > PROJECT_MAX_TOTAL) continue;
+    let text;
+    try { text = await readFileAt(root, ref, f.path); } catch { continue; }
+    if (text.includes('\0')) continue; // binary
+    included.set(f.path, text);
+    total += Buffer.byteLength(text);
+  }
+  const list = all.map((f) => '- ' + f.path + (included.has(f.path) ? '' : ' (content omitted)')).join('\n');
+  const blocks = all
+    .filter((f) => included.has(f.path))
+    .map((f) => `=====BEGIN FILE: ${f.path}=====\n${included.get(f.path).replace(/\s+$/, '')}\n=====END FILE=====`);
+  return {
+    count: included.size,
+    omitted: all.length - included.size,
+    text: `Tracked files (${all.length}; ${included.size} with contents):\n${list}\n\n${blocks.join('\n\n')}`
+  };
+}
+
+// Normalizes a generated README: unwraps an outer fence, matches the old file's line endings, ends with a newline.
+function fitReadme(output, previous) {
+  const crlf = !!previous && previous.includes('\r\n');
+  let t = stripOuterFence(output).replace(/\r?\n/g, crlf ? '\r\n' : '\n');
+  if (t.trim() && !t.endsWith('\n')) t += crlf ? '\r\n' : '\n';
+  return t;
+}
+
+// Saves a README generated by CreateReadMe.txt to <base>/README.md, asking before replacing one.
+async function saveCreatedReadme(base, output) {
+  if (!base) {
+    vscode.window.showWarningMessage('DevAssist: open a folder to save README.md. The generated README is open in a new tab.');
+    return openUntitled(output);
+  }
+  const target = path.join(base, 'README.md');
+  let previous = null;
+  try { previous = fs.readFileSync(target, 'utf8'); } catch { /* none yet */ }
+  const text = fitReadme(output, previous);
+  if (!text.trim()) {
+    vscode.window.showErrorMessage('DevAssist: the model returned an empty README. The raw reply is open in a new tab.');
+    return openUntitled(output);
+  }
+  if (previous !== null) {
+    const pick = await vscode.window.showWarningMessage('DevAssist: README.md already exists. Replace it with the generated one?', { modal: true }, 'Replace');
+    if (pick !== 'Replace') {
+      vscode.window.showInformationMessage('DevAssist: README.md was left unchanged. The generated README is open in a new tab.');
+      return openUntitled(text);
+    }
+  }
+  try {
+    fs.writeFileSync(target, text, 'utf8');
+  } catch (err) {
+    vscode.window.showErrorMessage(`DevAssist: could not write README.md — ${err.message}`);
+    return openUntitled(text);
+  }
+  const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(target));
+  await vscode.window.showTextDocument(doc, { preview: false });
+  vscode.window.showInformationMessage(`DevAssist: ${previous === null ? 'created' : 'replaced'} README.md.`);
 }
 
 async function runPreset(context, presetsDir, preset, selection) {
@@ -236,7 +343,9 @@ async function runPreset(context, presetsDir, preset, selection) {
   }
   const model = ai.model;
   const presetText = fs.readFileSync(path.join(presetsDir, preset.id), 'utf8');
-  const attachment = getAttachments(context)[preset.id] === 'diff' ? 'diff' : 'none';
+  const isCreateReadme = preset.id === CREATE_README_PRESET;
+  const stored = getAttachments(context)[preset.id];
+  const attachment = isCreateReadme ? 'project' : stored === 'diff' || stored === 'project' ? stored : 'none';
   const isRelease = preset.id === RELEASE_PRESET;
 
   let ctx = null;
@@ -267,18 +376,23 @@ async function runPreset(context, presetsDir, preset, selection) {
       previous: await previousVersion(root, selection, commits, version),
       repo: await githubRepo(root)
     };
+    if (preset.id === README_PRESET) {
+      try { ctx.readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8'); } catch { /* no README: sent without one */ }
+    }
+  } else if (attachment === 'project') {
+    if (!root) return vscode.window.showWarningMessage(`DevAssist: "${preset.title}" attaches the project's git-tracked files, but this folder is not a git repository.`);
+    let proj;
+    try {
+      proj = await collectProject(root, null);
+    } catch (err) {
+      return vscode.window.showErrorMessage(`DevAssist: could not read the project files — ${err.message}`);
+    }
+    if (!proj.count) return vscode.window.showWarningMessage('DevAssist: no readable tracked files were found to send.');
+    ctx = { project: proj.text, version: await versionFor(root, UNCOMMITTED, []), repo: await githubRepo(root) };
   }
 
   const prompt = buildPrompt(presetText, ctx);
-  const bytes = Buffer.byteLength(prompt);
-  if (bytes > LARGE_DIFF) {
-    const pick = await vscode.window.showWarningMessage(
-      `DevAssist: this request is ${(bytes / 1024).toFixed(0)} KB. Send it to ${model} anyway?`,
-      { modal: true },
-      'Send'
-    );
-    if (pick !== 'Send') return;
-  }
+  if (!(await confirmLarge(prompt, model))) return;
 
   let output;
   try {
@@ -290,6 +404,8 @@ async function runPreset(context, presetsDir, preset, selection) {
     vscode.window.showErrorMessage(`DevAssist: ${err.message}`);
     return;
   }
+
+  if (isCreateReadme) return saveCreatedReadme(root || workspaceDir(), output);
 
   // Replies with ===FILE: blocks are saved to <repo>/output/v<version>/ (or output/ without a version).
   const files = splitFiles(output);
@@ -395,13 +511,16 @@ class AutoRelease {
       }
       vscode.window.showInformationMessage(`DevAssist: tagged the latest commit ${tag} and pushed it to ${st.remote}.`);
 
-      if (getAutomation(this.context).autoRelease) await this.release(root, tag, version);
+      const auto = getAutomation(this.context);
+      const subject = (commits.find((c) => c.hash === st.hash) || {}).subject || '';
+      if (auto.autoRelease) await this.release(root, tag, version, subject);
+      if (auto.autoReadme) await this.updateReadme(root, st, tag, version, commits);
     } finally {
       this.busy = false;
     }
   }
 
-  async release(root, tag, version) {
+  async release(root, tag, version, subject) {
     const notesPath = path.join(root, 'output', tag, 'RELEASE_NOTES.md');
     let body;
     try {
@@ -425,7 +544,9 @@ class AutoRelease {
       return;
     }
     try {
-      const url = await createRelease({ token: session.accessToken, repo, tag, name: tag, body });
+      // Title: the tag (vX.Y.Z) by default, or the tagged commit's full subject line.
+      const name = getAutomation(this.context).releaseTitle === 'commit' && subject ? subject : tag;
+      const url = await createRelease({ token: session.accessToken, repo, tag, name, body });
       const pick = await vscode.window.showInformationMessage(`DevAssist: published GitHub release ${tag}.`, 'Open');
       if (pick && url) vscode.env.openExternal(vscode.Uri.parse(url));
     } catch (err) {
@@ -433,6 +554,134 @@ class AutoRelease {
     }
   }
 }
+
+/* ----------------------------- Autoupdate README ---------------------------- */
+// Runs UpdateReadMe.txt (current README.md + the tagged commit's diff) and replaces README.md with the
+// reply. When README.md doesn't exist, runs CreateReadMe.txt on the whole project instead.
+// Either way the result is committed and pushed.
+AutoRelease.prototype.updateReadme = async function (root, st, tag, version, commits) {
+  const warn = (m) => vscode.window.showWarningMessage(`DevAssist: README not updated — ${m}`);
+  const readmePath = path.join(root, 'README.md');
+  let current = null;
+  try { current = fs.readFileSync(readmePath, 'utf8'); } catch { /* missing: it will be created */ }
+  const creating = current === null;
+  if (!creating) {
+    try {
+      if (await hasLocalChanges(root, 'README.md')) {
+        warn('README.md has uncommitted changes. Commit or discard them first.');
+        return;
+      }
+    } catch (err) {
+      warn(err.message);
+      return;
+    }
+  }
+
+  const ai = getAiSettings(this.context);
+  const apiKey = await this.context.secrets.get(apiKeySecret(ai.provider));
+  if (!apiKey || !ai.model) {
+    warn(`set ${!apiKey ? 'an API key' : 'a model'} for ${ai.providerLabel} in Settings.`);
+    return;
+  }
+  const presetName = creating ? CREATE_README_PRESET : README_PRESET;
+  let presetText;
+  try {
+    presetText = fs.readFileSync(path.join(this.context.extensionPath, 'presets', presetName), 'utf8');
+  } catch {
+    warn(`presets/${presetName} was not found.`);
+    return;
+  }
+
+  let ctx;
+  if (creating) {
+    let proj;
+    try {
+      proj = await collectProject(root, st.hash); // the tagged commit, not uncommitted edits
+    } catch (err) {
+      warn(`could not read the project files (${err.message}).`);
+      return;
+    }
+    if (!proj.count) {
+      warn('no readable tracked files were found.');
+      return;
+    }
+    ctx = { project: proj.text, version, repo: await githubRepo(root) };
+  } else {
+    let diff;
+    try {
+      diff = await diffFor(root, st.hash);
+    } catch (err) {
+      warn(`could not read the git diff (${err.message}).`);
+      return;
+    }
+    if (!diff) {
+      warn('the tagged commit has no changes to send.');
+      return;
+    }
+    ctx = {
+      diff,
+      version,
+      previous: await previousVersion(root, st.hash, commits, version),
+      repo: await githubRepo(root),
+      readme: current
+    };
+  }
+  const prompt = buildPrompt(presetText, ctx);
+  if (!(await confirmLarge(prompt, ai.model))) return;
+
+  let output;
+  try {
+    output = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `DevAssist: ${creating ? 'creating' : 'updating'} README.md on ${ai.model} (${ai.providerLabel})…`, cancellable: true },
+      (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, model: ai.model, prompt, token })
+    );
+  } catch (err) {
+    vscode.window.showErrorMessage(`DevAssist: could not ${creating ? 'create' : 'update'} README.md — ${err.message}`);
+    return;
+  }
+  const next = fitReadme(output, current);
+  if (!next.trim()) {
+    warn('the model returned an empty README.');
+    return;
+  }
+
+  // HEAD moved while the model was working: committing/pushing now could publish unrelated commits.
+  try {
+    if ((await headHash(root)) !== st.hash) {
+      warn('new commits were made while it was generating, so nothing was written.');
+      return;
+    }
+  } catch (err) {
+    warn(err.message);
+    return;
+  }
+
+  try {
+    fs.writeFileSync(readmePath, next, 'utf8');
+  } catch (err) {
+    vscode.window.showErrorMessage(`DevAssist: could not write README.md — ${err.message}`);
+    return;
+  }
+  let hash;
+  try {
+    hash = await commitFile(root, 'README.md', `${creating ? 'Add' : 'Update'} README for ${tag}`);
+  } catch (err) {
+    vscode.window.showErrorMessage(`DevAssist: README.md was written but the commit failed — ${err.message}`);
+    return;
+  }
+  if (!hash) {
+    vscode.window.showInformationMessage('DevAssist: README.md is already up to date.');
+    return;
+  }
+  this.handled.add(hash); // don't treat our own commit as a new release
+  try {
+    await pushBranch(root, st.remote, st.branch);
+  } catch (err) {
+    vscode.window.showErrorMessage(`DevAssist: README.md was committed locally, but the push failed — ${err.message}`);
+    return;
+  }
+  vscode.window.showInformationMessage(`DevAssist: README.md ${creating ? 'created' : 'updated'}, committed and pushed to ${st.remote}/${st.branch}.`);
+};
 
 /* ------------------------------ Helpers -------------------------------- */
 function titleFromText(text) {
@@ -616,6 +865,8 @@ class SidebarProvider {
           await g.update(CUSTOM_URL_KEY, String(msg.baseUrl || '').trim());
           await g.update(AUTOTAG_KEY, !!msg.autoTag);
           await g.update(AUTORELEASE_KEY, !!msg.autoTag && !!msg.autoRelease);
+          await g.update(RELEASE_TITLE_KEY, RELEASE_TITLES.includes(msg.releaseTitle) ? msg.releaseTitle : 'version');
+          await g.update(AUTOREADME_KEY, !!msg.autoTag && !!msg.autoReadme);
           this.onSettingsSaved();
           this.view.webview.postMessage({ type: 'settingsSaved' });
           break;

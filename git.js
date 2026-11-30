@@ -168,7 +168,57 @@ async function createAndPushTag(root, remote, tag, hash, existsLocally) {
   await git(root, ['push', remote, `refs/tags/${tag}`]);
 }
 
+// True when `file` (relative to the repo root) has uncommitted changes or is untracked.
+async function hasLocalChanges(root, file) {
+  return !!(await git(root, ['status', '--porcelain', '--', file])).trim();
+}
+
+async function headHash(root) {
+  return (await git(root, ['rev-parse', 'HEAD'])).trim();
+}
+
+// Commits only `file` (even if other files are staged) and returns the new HEAD hash.
+// Returns '' when the file has no changes to commit.
+async function commitFile(root, file, message) {
+  await git(root, ['add', '--', file]);
+  if (!(await git(root, ['diff', '--cached', '--name-only', '--', file])).trim()) return '';
+  await git(root, ['commit', '-m', message, '--only', '--', file]);
+  return headHash(root);
+}
+
+async function pushBranch(root, remote, branch) {
+  await git(root, ['push', remote, branch]);
+}
+
+// Tracked files as [{ path, size }]. With `ref`: the files in that commit; otherwise the working tree.
+async function trackedFiles(root, ref) {
+  if (ref) {
+    const out = await git(root, ['ls-tree', '-r', '-l', '-z', ref]);
+    return out.split('\0').filter(Boolean).map((e) => {
+      const tab = e.indexOf('\t');
+      const meta = e.slice(0, tab).trim().split(/\s+/);
+      return { type: meta[1], size: Number(meta[3]) || 0, path: e.slice(tab + 1) };
+    }).filter((f) => f.type === 'blob').map((f) => ({ path: f.path, size: f.size }));
+  }
+  const out = await git(root, ['ls-files', '-z']);
+  const files = [];
+  for (const p of out.split('\0').filter(Boolean)) {
+    try {
+      const st = fs.statSync(path.join(root, p));
+      if (st.isFile()) files.push({ path: p, size: st.size });
+    } catch { /* deleted but still tracked */ }
+  }
+  return files;
+}
+
+// File contents at `ref` (a commit), or from the working tree when `ref` is falsy.
+async function readFileAt(root, ref, file) {
+  if (ref) return git(root, ['show', `${ref}:${file}`]);
+  return fs.readFileSync(path.join(root, file), 'utf8');
+}
+
 module.exports = {
+  trackedFiles, readFileAt, hasLocalChanges, headHash, commitFile, pushBranch,
   pushState, tagTarget, remoteHasTag, createAndPushTag,
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
 };

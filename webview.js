@@ -144,6 +144,16 @@ function getHtml(cspSource) {
     <label class="check"><input id="autoRelease" type="checkbox" /> Auto releaselog
       <span class="hint">After autotag, publish a GitHub release from output/vX.Y.Z/RELEASE_NOTES.md. Requires Autotag.</span>
     </label>
+    <label id="releaseTitleRow">Release title
+      <select id="releaseTitle">
+        <option value="version">Version number (e.g. v0.6.0)</option>
+        <option value="commit">Commit message</option>
+      </select>
+      <span class="hint">Used for the title of the GitHub release. Applies when Auto releaselog is on.</span>
+    </label>
+    <label class="check"><input id="autoReadme" type="checkbox" /> Autoupdate readme
+      <span class="hint">After autotag (and the release, if enabled), regenerate the root README.md with the UpdateReadMe preset, then commit and push it. Requires Autotag. If README.md is missing, it is created from the whole project (CreateReadMe preset).</span>
+    </label>
     <div class="row">
       <button id="saveSettings" class="primary">Save</button>
       <button id="cancelSettings" class="secondary">Cancel</button>
@@ -299,13 +309,15 @@ function getHtml(cspSource) {
       var att = document.createElement('select');
       att.className = 'attach';
       att.title = 'What to send with this prompt';
-      [['none', 'None'], ['diff', 'Git diff']].forEach(function (o) {
+      var fixedProject = p.id === 'CreateReadMe.txt';
+      (fixedProject ? [['project', 'Project files']] : [['none', 'None'], ['diff', 'Git diff'], ['project', 'Project files']]).forEach(function (o) {
         var opt = document.createElement('option');
         opt.value = o[0];
         opt.textContent = o[1];
         att.appendChild(opt);
       });
-      att.value = attachments[p.id] === 'diff' ? 'diff' : 'none';
+      att.value = fixedProject ? 'project' : (attachments[p.id] === 'diff' || attachments[p.id] === 'project' ? attachments[p.id] : 'none');
+      att.disabled = fixedProject;
       att.addEventListener('change', function () {
         attachments[p.id] = att.value;
         vscode.postMessage({ type: 'setAttachment', id: p.id, value: att.value });
@@ -342,6 +354,15 @@ function getHtml(cspSource) {
     $('autoRelease').disabled = !on;
     if (!on) $('autoRelease').checked = false;
     $('autoRelease').parentNode.classList.toggle('disabled', !on);
+    $('autoReadme').disabled = !on;
+    if (!on) $('autoReadme').checked = false;
+    $('autoReadme').parentNode.classList.toggle('disabled', !on);
+    syncReleaseTitle();
+  }
+  function syncReleaseTitle() {
+    var on = $('autoRelease').checked;
+    $('releaseTitle').disabled = !on;
+    $('releaseTitleRow').style.opacity = on ? '' : '0.55';
   }
   $('provider').addEventListener('change', function () {
     stashFields();
@@ -349,6 +370,7 @@ function getHtml(cspSource) {
     loadFields();
   });
   $('autoTag').addEventListener('change', syncAutoRelease);
+  $('autoRelease').addEventListener('change', syncReleaseTitle);
 
   $('saveSettings').addEventListener('click', function () {
     stashFields();
@@ -359,7 +381,9 @@ function getHtml(cspSource) {
       models: st.models,
       baseUrl: $('baseUrl').value,
       autoTag: $('autoTag').checked,
-      autoRelease: $('autoRelease').checked
+      autoRelease: $('autoRelease').checked,
+      releaseTitle: $('releaseTitle').value,
+      autoReadme: $('autoReadme').checked
     });
   });
   $('cancelSettings').addEventListener('click', function () { showSettings(false); });
@@ -393,6 +417,8 @@ function getHtml(cspSource) {
       $('baseUrl').value = msg.baseUrl || '';
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
+      $('autoReadme').checked = !!msg.autoReadme;
+      $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';
       syncAutoRelease();
       loadFields();
       showSettings(true);
