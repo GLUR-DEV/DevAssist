@@ -2,16 +2,14 @@ const { execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
-// Diff scopes the user can pick in Settings.
-//   uncommittedNoUntracked: `git diff HEAD`                  (tracked files only)
-//   uncommitted:            `git diff HEAD` + untracked files
-//   branch:                 `git diff <base>` + untracked    (branch commits + uncommitted)
-const SCOPES = ['uncommittedNoUntracked', 'uncommitted', 'branch'];
-const MAX_UNTRACKED_FILE = 200 * 1024; // skip single untracked files bigger than this
+const UNCOMMITTED = 'uncommitted';
+const VERSION_RE = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)/;
 
 function git(cwd, args) {
   return new Promise((resolve, reject) => {
-    execFile('git', args, { cwd, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    // GIT_TERMINAL_PROMPT=0: fail instead of hanging if a push needs credentials we can't ask for.
+    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+    execFile('git', args, { cwd, env, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) return reject(new Error((stderr || err.message).trim()));
       resolve(stdout);
     });
@@ -28,67 +26,87 @@ async function findRepoRoot(dir) {
   }
 }
 
-async function untrackedAsDiff(root) {
-  const out = await git(root, ['ls-files', '--others', '--exclude-standard', '-z']);
-  const files = out.split('\0').filter(Boolean);
-  let text = '';
-  for (const f of files) {
-    const full = path.join(root, f);
-    let buf;
-    try {
-      const st = fs.statSync(full);
-      if (!st.isFile()) continue;
-      if (st.size > MAX_UNTRACKED_FILE) {
-        text += `\n# New file (not shown, too large): ${f}\n`;
-        continue;
-      }
-      buf = fs.readFileSync(full);
-    } catch {
-      continue;
-    }
-    if (buf.includes(0)) {
-      text += `\n# New binary file: ${f}\n`;
-      continue;
-    }
-    const lines = buf.toString('utf8').replace(/\r?\n$/, '').split(/\r?\n/);
-    text += `\ndiff --git a/${f} b/${f}\nnew file\n--- /dev/null\n+++ b/${f}\n` +
-      lines.map((l) => '+' + l).join('\n') + '\n';
+async function currentBranch(root) {
+  try {
+    return (await git(root, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
+  } catch {
+    return ''; // no commits yet
   }
-  return { text, count: files.length };
 }
 
-// Captures the changes for the given scope.
-// Returns { inRepo, root, branch, base, scope, diff, files } — diff is '' when nothing changed.
-async function captureChanges(dir, { scope, baseBranch }) {
-  const root = await findRepoRoot(dir);
-  if (!root) return { inRepo: false };
-  if (!SCOPES.includes(scope)) scope = 'uncommittedNoUntracked';
-
-  let branch = '';
-  try { branch = (await git(root, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim(); } catch { /* no commits */ }
-
-  const base = scope === 'branch' ? baseBranch : 'HEAD';
-  if (scope === 'branch') {
-    try {
-      await git(root, ['rev-parse', '--verify', '--quiet', baseBranch + '^{commit}']);
-    } catch {
-      throw new Error(`Base branch "${baseBranch}" was not found in this repository.`);
-    }
+// All commits reachable from HEAD, newest first: [{ hash, short, subject }].
+async function listCommits(root) {
+  let out;
+  try {
+    out = await git(root, ['log', '--no-color', '--format=%H%x1f%h%x1f%s%x1e']);
+  } catch {
+    return []; // no commits yet
   }
-
-  let diff = await git(root, ['diff', '--no-color', base]);
-  const stat = (await git(root, ['diff', '--name-only', base])).split('\n').filter(Boolean);
-  let files = stat.length;
-  if (scope !== 'uncommittedNoUntracked') {
-    const u = await untrackedAsDiff(root);
-    diff += u.text;
-    files += u.count;
-  }
-  return { inRepo: true, root, branch, base, scope, diff: diff.trim(), files };
+  return out
+    .split('\x1e')
+    .map((r) => r.trim())
+    .filter(Boolean)
+    .map((r) => {
+      const [hash, short, subject] = r.split('\x1f');
+      return { hash, short, subject: subject || '' };
+    });
 }
 
-// Latest semver tag (vX.Y.Z or X.Y.Z) that isn't `current`, without the leading v. '' if none.
-async function previousVersion(root, current) {
+// Diff for a selection: "uncommitted" = `git diff HEAD` (tracked files),
+// a commit hash = only the changes made in that commit.
+async function diffFor(root, selection) {
+  if (selection === UNCOMMITTED) {
+    try {
+      return (await git(root, ['diff', '--no-color', 'HEAD'])).trim();
+    } catch {
+      return (await git(root, ['diff', '--no-color', '--cached'])).trim(); // repo with no commits
+    }
+  }
+  return (await git(root, ['show', '--no-color', '--format=', selection])).trim();
+}
+
+function versionFromText(text) {
+  const m = VERSION_RE.exec(text || '');
+  return m ? m[1] : '';
+}
+
+function versionFromPackageJson(text) {
+  try {
+    const v = JSON.parse(text).version;
+    return typeof v === 'string' ? v : '';
+  } catch {
+    return '';
+  }
+}
+
+// Version for a selection: "vX.Y.Z" in the commit message, else "version" in package.json
+// (at that commit, or in the working tree for uncommitted changes).
+async function versionFor(root, selection, commits) {
+  if (selection === UNCOMMITTED) {
+    try {
+      return versionFromPackageJson(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    } catch {
+      return '';
+    }
+  }
+  const c = commits.find((x) => x.hash === selection);
+  const fromMsg = versionFromText(c && c.subject);
+  if (fromMsg) return fromMsg;
+  try {
+    return versionFromPackageJson(await git(root, ['show', `${selection}:package.json`]));
+  } catch {
+    return '';
+  }
+}
+
+// Previous version: the first older commit message with a different vX.Y.Z,
+// else the newest semver tag that isn't `current`. '' if none.
+async function previousVersion(root, selection, commits, current) {
+  const start = selection === UNCOMMITTED ? 0 : commits.findIndex((c) => c.hash === selection) + 1;
+  for (let i = Math.max(start, 0); i < commits.length; i++) {
+    const v = versionFromText(commits[i].subject);
+    if (v && v !== current) return v;
+  }
   try {
     const tags = (await git(root, ['tag', '--list', '--sort=-v:refname'])).split('\n').map((t) => t.trim());
     for (const t of tags) {
@@ -102,7 +120,7 @@ async function previousVersion(root, current) {
 // "owner/name" from a GitHub origin remote, '' otherwise.
 async function githubRepo(root) {
   try {
-    const url = (await git(root, ['remote', 'get-url', 'origin'])).trim();
+    const url = (await git(root, ['config', '--get', 'remote.origin.url'])).trim();
     const m = url.match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i);
     return m ? `${m[1]}/${m[2]}` : '';
   } catch {
@@ -110,4 +128,47 @@ async function githubRepo(root) {
   }
 }
 
-module.exports = { SCOPES, findRepoRoot, captureChanges, previousVersion, githubRepo };
+// HEAD commit and whether it equals its upstream (i.e. has been pushed).
+// Returns { hash, branch, remote, pushed } or null (detached HEAD / no commits / no upstream).
+async function pushState(root) {
+  try {
+    const branch = (await git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).trim();
+    const hash = (await git(root, ['rev-parse', 'HEAD'])).trim();
+    let remote = '';
+    try { remote = (await git(root, ['config', `branch.${branch}.remote`])).trim(); } catch { /* none */ }
+    let upstream;
+    try {
+      upstream = (await git(root, ['rev-parse', '@{u}'])).trim();
+    } catch {
+      if (!remote) remote = 'origin';
+      upstream = (await git(root, ['rev-parse', `refs/remotes/${remote}/${branch}`])).trim();
+    }
+    return { hash, branch, remote: remote || 'origin', pushed: upstream === hash };
+  } catch {
+    return null;
+  }
+}
+
+// Commit a tag points to, or '' if the tag doesn't exist locally.
+async function tagTarget(root, tag) {
+  try {
+    return (await git(root, ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}^{commit}`])).trim();
+  } catch {
+    return '';
+  }
+}
+
+async function remoteHasTag(root, remote, tag) {
+  return !!(await git(root, ['ls-remote', '--tags', remote, `refs/tags/${tag}`])).trim();
+}
+
+// Creates an annotated tag on `hash` (unless it already exists locally) and pushes it.
+async function createAndPushTag(root, remote, tag, hash, existsLocally) {
+  if (!existsLocally) await git(root, ['tag', '-a', tag, '-m', tag, hash]);
+  await git(root, ['push', remote, `refs/tags/${tag}`]);
+}
+
+module.exports = {
+  pushState, tagTarget, remoteHasTag, createAndPushTag,
+  UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
+};

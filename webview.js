@@ -108,7 +108,16 @@ function getHtml(cspSource) {
   .gitstatus .dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%;
     background: var(--vscode-disabledForeground, #888); }
   .gitstatus.repo .dot { background: var(--vscode-testing-iconPassed, #3fb950); }
-  .version { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; font-size: 0.9em; }
+  .commitpick { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; font-size: 0.9em; }
+  .commitpick .row { gap: 4px; }
+  .commitpick select { flex: 1; min-width: 0; }
+  .actions select.attach { width: auto; margin-left: auto; padding: 2px 4px; font-size: 0.85em; }
+  .actions .attach-label { margin-left: auto; align-self: center; font-size: 0.8em; color: var(--vscode-descriptionForeground); }
+  .actions .attach-label + select.attach { margin-left: 4px; }
+  .settings label.check { display: block; }
+  .settings label.check input { width: auto; margin: 0 6px 0 0; vertical-align: middle; }
+  .settings label.check .hint { display: block; margin: 2px 0 0 22px; }
+  .settings label.check.disabled { opacity: 0.55; }
   .hint { font-size: 0.8em; color: var(--vscode-descriptionForeground); }
   .empty { padding: 16px 0; text-align: center; color: var(--vscode-descriptionForeground); }
 </style>
@@ -116,28 +125,24 @@ function getHtml(cspSource) {
 <body>
   <div id="settings" class="settings" hidden>
     <h2>Settings</h2>
+    <label>Provider
+      <select id="provider"></select>
+    </label>
+    <label id="baseUrlRow" hidden>Base URL
+      <input id="baseUrl" type="text" spellcheck="false" placeholder="https://example.com/v1" />
+      <span class="hint">OpenAI-compatible endpoint; /chat/completions is added automatically.</span>
+    </label>
     <label>API key
       <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="Enter your API key" />
     </label>
     <label>Model
-      <input id="model" type="text" spellcheck="false" placeholder="gemini-3.5-flash-lite" />
+      <input id="model" type="text" spellcheck="false" />
     </label>
-    <label>Changes to send with a preset
-      <select id="diffScope">
-        <option value="uncommittedNoUntracked">Uncommitted changes (tracked files only)</option>
-        <option value="uncommitted">Uncommitted changes + new untracked files</option>
-        <option value="branch">Everything vs base branch (commits + uncommitted + untracked)</option>
-      </select>
+    <label class="check"><input id="autoTag" type="checkbox" /> Autotag
+      <span class="hint">When the latest commit is pushed, tag it vX.Y.Z (from the commit message or package.json) and push the tag.</span>
     </label>
-    <label>Base branch
-      <input id="baseBranch" type="text" spellcheck="false" placeholder="main" />
-      <span class="hint">Used by "Everything vs base branch".</span>
-    </label>
-    <label>Capture changes
-      <select id="captureMode">
-        <option value="onRun">When a preset is run</option>
-        <option value="live">Live (watch files for changes)</option>
-      </select>
+    <label class="check"><input id="autoRelease" type="checkbox" /> Auto releaselog
+      <span class="hint">After autotag, publish a GitHub release from output/vX.Y.Z/RELEASE_NOTES.md. Requires Autotag.</span>
     </label>
     <div class="row">
       <button id="saveSettings" class="primary">Save</button>
@@ -157,9 +162,13 @@ function getHtml(cspSource) {
   </div>
 
   <div id="gitstatus" class="gitstatus"><span class="dot"></span><span id="gittext">Checking for a git repository…</span></div>
-  <label class="version">Version
-    <input id="version" type="text" spellcheck="false" placeholder="e.g. 0.4.0 (required for GenerateChangelog)" />
-  </label>
+  <div class="commitpick">
+    <label for="commit">Git diff from</label>
+    <div class="row">
+      <select id="commit"><option value="uncommitted">Uncommitted changes</option></select>
+      <button id="refreshGit" class="ghost" title="Reload commits">↻</button>
+    </div>
+  </div>
 
   <div class="section-head"><span>Saved</span><span id="count" class="count">0</span></div>
   <input id="search" type="search" placeholder="Search saved text…" />
@@ -187,7 +196,29 @@ function getHtml(cspSource) {
   }
 
   titleEl.addEventListener('input', function () { titleEl.classList.remove('invalid'); });
-  $('version').addEventListener('input', function () { $('version').classList.remove('invalid'); });
+  $('refreshGit').addEventListener('click', function () { vscode.postMessage({ type: 'refreshGit' }); });
+
+  var attachments = {};
+
+  function renderCommits(git) {
+    var sel = $('commit');
+    var keep = sel.value || 'uncommitted';
+    sel.textContent = '';
+    var first = document.createElement('option');
+    first.value = 'uncommitted';
+    first.textContent = 'Uncommitted changes';
+    sel.appendChild(first);
+    (git.commits || []).forEach(function (c) {
+      var o = document.createElement('option');
+      o.value = c.hash;
+      o.textContent = c.label;
+      o.title = c.label;
+      sel.appendChild(o);
+    });
+    sel.disabled = !git.inRepo;
+    var exists = Array.prototype.some.call(sel.options, function (o) { return o.value === keep; });
+    sel.value = exists ? keep : 'uncommitted';
+  }
 
   $('save').addEventListener('click', function () {
     if (!titleEl.value.trim()) {
@@ -258,16 +289,28 @@ function getHtml(cspSource) {
       var actions = document.createElement('div');
       actions.className = 'actions';
       actions.appendChild(ghost('Run', '', function () {
-        var versionEl = $('version');
-        if (p.id === 'GenerateChangelog.txt' && !versionEl.value.trim()) {
-          versionEl.classList.add('invalid');
-          versionEl.focus();
-          setStatus('A version number is required.', 'err');
-          return;
-        }
-        vscode.postMessage({ type: 'runPreset', id: p.id, version: versionEl.value });
+        vscode.postMessage({ type: 'runPreset', id: p.id, commit: $('commit').value });
       }));
       actions.appendChild(ghost('Open', '', function () { vscode.postMessage({ type: 'openPreset', id: p.id }); }));
+      var lbl = document.createElement('span');
+      lbl.className = 'attach-label';
+      lbl.textContent = 'Attachments';
+      actions.appendChild(lbl);
+      var att = document.createElement('select');
+      att.className = 'attach';
+      att.title = 'What to send with this prompt';
+      [['none', 'None'], ['diff', 'Git diff']].forEach(function (o) {
+        var opt = document.createElement('option');
+        opt.value = o[0];
+        opt.textContent = o[1];
+        att.appendChild(opt);
+      });
+      att.value = attachments[p.id] === 'diff' ? 'diff' : 'none';
+      att.addEventListener('change', function () {
+        attachments[p.id] = att.value;
+        vscode.postMessage({ type: 'setAttachment', id: p.id, value: att.value });
+      });
+      actions.appendChild(att);
       li.appendChild(actions);
       ul.appendChild(li);
     });
@@ -277,14 +320,46 @@ function getHtml(cspSource) {
     $('settings').hidden = !show;
     $('main').hidden = show;
   }
+  // Settings state: every provider keeps its own key and model while the form is open.
+  var st = { providers: [], keys: {}, models: {}, current: 'gemini' };
+
+  function providerInfo(id) {
+    return st.providers.filter(function (p) { return p.id === id; })[0] || { id: id, defaultModel: '' };
+  }
+  function stashFields() {
+    st.keys[st.current] = $('apiKey').value;
+    st.models[st.current] = $('model').value;
+  }
+  function loadFields() {
+    var info = providerInfo(st.current);
+    $('apiKey').value = st.keys[st.current] || '';
+    $('model').value = st.models[st.current] || info.defaultModel || '';
+    $('model').placeholder = info.defaultModel || 'Model name';
+    $('baseUrlRow').hidden = st.current !== 'custom';
+  }
+  function syncAutoRelease() {
+    var on = $('autoTag').checked;
+    $('autoRelease').disabled = !on;
+    if (!on) $('autoRelease').checked = false;
+    $('autoRelease').parentNode.classList.toggle('disabled', !on);
+  }
+  $('provider').addEventListener('change', function () {
+    stashFields();
+    st.current = $('provider').value;
+    loadFields();
+  });
+  $('autoTag').addEventListener('change', syncAutoRelease);
+
   $('saveSettings').addEventListener('click', function () {
+    stashFields();
     vscode.postMessage({
       type: 'saveSettings',
-      apiKey: $('apiKey').value,
-      model: $('model').value,
-      baseBranch: $('baseBranch').value,
-      diffScope: $('diffScope').value,
-      captureMode: $('captureMode').value
+      provider: st.current,
+      keys: st.keys,
+      models: st.models,
+      baseUrl: $('baseUrl').value,
+      autoTag: $('autoTag').checked,
+      autoRelease: $('autoRelease').checked
     });
   });
   $('cancelSettings').addEventListener('click', function () { showSettings(false); });
@@ -292,23 +367,34 @@ function getHtml(cspSource) {
   window.addEventListener('message', function (e) {
     var msg = e.data;
     if (msg.type === 'items') {
+      attachments = msg.attachments || {};
       render(msg.items);
       renderPresets(msg.presets || []);
       if (msg.git) {
         $('gittext').textContent = msg.git.text;
         $('gitstatus').className = 'gitstatus' + (msg.git.inRepo ? ' repo' : '');
+        renderCommits(msg.git);
       }
     }
-    if (msg.type === 'version') {
-      $('version').value = msg.version || '';
-      $('version').classList.remove('invalid');
-    }
     if (msg.type === 'showSettings') {
-      $('apiKey').value = msg.apiKey || '';
-      $('model').value = msg.model || 'gemini-3.5-flash-lite';
-      $('baseBranch').value = msg.baseBranch || 'main';
-      $('diffScope').value = msg.diffScope || 'uncommittedNoUntracked';
-      $('captureMode').value = msg.captureMode || 'onRun';
+      st.providers = msg.providers || [];
+      st.keys = msg.keys || {};
+      st.models = msg.models || {};
+      st.current = msg.provider || 'gemini';
+      var sel = $('provider');
+      sel.textContent = '';
+      st.providers.forEach(function (p) {
+        var o = document.createElement('option');
+        o.value = p.id;
+        o.textContent = p.label;
+        sel.appendChild(o);
+      });
+      sel.value = st.current;
+      $('baseUrl').value = msg.baseUrl || '';
+      $('autoTag').checked = !!msg.autoTag;
+      $('autoRelease').checked = !!msg.autoRelease;
+      syncAutoRelease();
+      loadFields();
       showSettings(true);
       $('apiKey').focus();
     }

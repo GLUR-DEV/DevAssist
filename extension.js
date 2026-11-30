@@ -3,8 +3,12 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { getHtml } = require('./webview');
-const { SCOPES, findRepoRoot, captureChanges, previousVersion, githubRepo } = require('./git');
-const gemini = require('./gemini');
+const {
+  UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
+  , pushState, tagTarget, remoteHasTag, createAndPushTag
+} = require('./git');
+const { PROVIDERS, getProvider, generate } = require('./providers');
+const { createRelease } = require('./github');
 
 /* ---------------------------- Storage layer ---------------------------- */
 // Each saved item = <id>.txt (content) + an entry in index.json (metadata).
@@ -104,24 +108,52 @@ function listPresets(presetsDir) {
 }
 
 /* ------------------------------ Settings ------------------------------- */
-const API_KEY_SECRET = 'devAssist.apiKey';
-const MODEL_KEY = 'devAssist.model';
-const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
-const BASE_BRANCH_KEY = 'devAssist.baseBranch';
-const SCOPE_KEY = 'devAssist.diffScope';
-const CAPTURE_KEY = 'devAssist.captureMode';
-const DEFAULTS = { baseBranch: 'main', diffScope: 'uncommittedNoUntracked', captureMode: 'onRun' };
-const CAPTURE_MODES = ['onRun', 'live'];
-const LARGE_DIFF = 500 * 1024; // ask before sending diffs bigger than this
+const LEGACY_API_KEY_SECRET = 'devAssist.apiKey'; // pre-0.6 single key (Gemini)
+const LEGACY_MODEL_KEY = 'devAssist.model'; // pre-0.6 single model (Gemini)
+const PROVIDER_KEY = 'devAssist.provider';
+const MODELS_KEY = 'devAssist.models'; // { [providerId]: model }
+const CUSTOM_URL_KEY = 'devAssist.customBaseUrl';
+const AUTOTAG_KEY = 'devAssist.autoTag';
+const AUTORELEASE_KEY = 'devAssist.autoRelease';
+const apiKeySecret = (providerId) => `devAssist.apiKey.${providerId}`;
+const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'diff' | 'none' }
+const ATTACHMENT_TYPES = ['none', 'diff'];
+const RELEASE_PRESET = 'Change&ReleaseLog.txt'; // needs a version and must return ===FILE: blocks
+const LARGE_DIFF = 500 * 1024; // ask before sending requests bigger than this
 
-function getSettings(context) {
-  const g = (k, d) => context.globalState.get(k, d);
+// Moves the pre-0.6 single API key / model over to the Gemini provider (runs once).
+async function migrateSettings(context) {
+  const oldKey = await context.secrets.get(LEGACY_API_KEY_SECRET);
+  if (oldKey) {
+    if (!(await context.secrets.get(apiKeySecret('gemini')))) await context.secrets.store(apiKeySecret('gemini'), oldKey);
+    await context.secrets.delete(LEGACY_API_KEY_SECRET);
+  }
+  const oldModel = context.globalState.get(LEGACY_MODEL_KEY);
+  if (oldModel) {
+    const models = context.globalState.get(MODELS_KEY, {});
+    if (!models.gemini) await context.globalState.update(MODELS_KEY, { ...models, gemini: oldModel });
+    await context.globalState.update(LEGACY_MODEL_KEY, undefined);
+  }
+}
+
+function getAiSettings(context) {
+  const provider = getProvider(context.globalState.get(PROVIDER_KEY, 'gemini'));
+  const models = context.globalState.get(MODELS_KEY, {});
   return {
-    model: g(MODEL_KEY, DEFAULT_MODEL),
-    baseBranch: g(BASE_BRANCH_KEY, DEFAULTS.baseBranch),
-    diffScope: g(SCOPE_KEY, DEFAULTS.diffScope),
-    captureMode: g(CAPTURE_KEY, DEFAULTS.captureMode)
+    provider: provider.id,
+    providerLabel: provider.label,
+    model: models[provider.id] || provider.defaultModel,
+    baseUrl: context.globalState.get(CUSTOM_URL_KEY, '')
   };
+}
+
+function getAutomation(context) {
+  const autoTag = !!context.globalState.get(AUTOTAG_KEY, false);
+  return { autoTag, autoRelease: autoTag && !!context.globalState.get(AUTORELEASE_KEY, false) };
+}
+
+function getAttachments(context) {
+  return context.globalState.get(ATTACHMENTS_KEY, {});
 }
 
 function workspaceDir() {
@@ -129,91 +161,21 @@ function workspaceDir() {
   return f && f.length ? f[0].uri.fsPath : null;
 }
 
-/* ------------------------- Git change memory -------------------------- */
-// Holds the last captured changes. In "live" mode it is kept up to date by a
-// file watcher; in "onRun" mode it is refreshed right before a preset runs.
-class ChangeMemory {
-  constructor(context, onChange) {
-    this.context = context;
-    this.onChange = onChange;
-    this.snapshot = null; // result of captureChanges, or { error }
-    this.watcher = undefined;
-    this.timer = undefined;
-  }
-
-  async capture() {
-    const s = getSettings(this.context);
-    try {
-      this.snapshot = await captureChanges(workspaceDir(), { scope: s.diffScope, baseBranch: s.baseBranch });
-    } catch (err) {
-      const root = await findRepoRoot(workspaceDir());
-      this.snapshot = { inRepo: !!root, root, error: err.message };
-    }
-    this.onChange();
-    return this.snapshot;
-  }
-
-  applyMode() {
-    const live = getSettings(this.context).captureMode === 'live';
-    if (live && !this.watcher) {
-      this.watcher = vscode.workspace.createFileSystemWatcher('**/*');
-      const schedule = () => {
-        clearTimeout(this.timer);
-        this.timer = setTimeout(() => this.capture(), 1000);
-      };
-      this.watcher.onDidChange(schedule);
-      this.watcher.onDidCreate(schedule);
-      this.watcher.onDidDelete(schedule);
-    } else if (!live && this.watcher) {
-      this.watcher.dispose();
-      this.watcher = undefined;
-      clearTimeout(this.timer);
-    }
-    return this.capture();
-  }
-
-  dispose() {
-    if (this.watcher) this.watcher.dispose();
-    clearTimeout(this.timer);
-  }
-
-  // Short status line for the sidebar.
-  status() {
-    const s = this.snapshot;
-    const mode = getSettings(this.context).captureMode === 'live' ? 'live' : 'captured on Run';
-    if (!s) return { inRepo: false, text: 'Checking for a git repository…' };
-    if (!s.inRepo) return { inRepo: false, text: 'Not a git repository — presets run without change context.' };
-    if (s.error) return { inRepo: true, text: 'Git repository · ' + s.error };
-    const vs = s.scope === 'branch' ? `vs ${s.base}` : 'uncommitted';
-    return { inRepo: true, text: `Git repository · ${s.branch || '(no branch)'} · ${s.files} changed file(s) ${vs} · ${mode}` };
-  }
+/* ------------------------------ Git state ------------------------------ */
+// Repo detection + commit list for the sidebar dropdown.
+async function readGitState() {
+  const root = await findRepoRoot(workspaceDir());
+  if (!root) return { inRepo: false, commits: [] };
+  return { inRepo: true, root, branch: await currentBranch(root), commits: await listCommits(root) };
 }
 
-const CHANGELOG_PRESET = 'GenerateChangelog.txt';
-
-// Reads "version" from package.json in the repo root (or the workspace folder).
-async function detectVersion() {
-  const dir = workspaceDir();
-  if (!dir) return '';
-  const root = (await findRepoRoot(dir)) || dir;
-  try {
-    const v = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-    return typeof v === 'string' ? v : '';
-  } catch {
-    return '';
-  }
+function gitStatusText(state) {
+  if (!state) return { inRepo: false, text: 'Checking for a git repository…' };
+  if (!state.inRepo) return { inRepo: false, text: 'Not a git repository — "git diff" attachments are unavailable.' };
+  return { inRepo: true, text: `Git repository · ${state.branch || '(no branch)'} · ${state.commits.length} commit(s)` };
 }
 
-// Changelog prompt: metadata lines, the preset text, then the diff after "## Git diff".
-function buildChangelogPrompt(presetText, snap, meta) {
-  const lines = [`Version: ${meta.version}`, `Date: ${meta.date}`];
-  if (meta.previous) lines.push(`Previous: ${meta.previous}`);
-  if (meta.repo) lines.push(`Repo: ${meta.repo}`);
-  let body = presetText.trim();
-  if (!/^## Git diff\s*$/m.test(body)) body += '\n\n## Git diff';
-  return lines.join('\n') + '\n\n' + body + '\n' + snap.diff;
-}
-
+/* ------------------------------ Prompting ------------------------------ */
 // Splits "===FILE: name===" blocks (ending at the next marker or ===END===). [] when none.
 function splitFiles(text) {
   const re = /^===FILE:\s*(.+?)\s*===\s*$/gm;
@@ -235,61 +197,83 @@ function localDate() {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-function buildPrompt(presetText, snap) {
-  let prompt = presetText.trim() +
-    '\n\nRespond in plain text only. Do not wrap the answer in code fences and do not produce files or attachments.';
-  if (snap && snap.inRepo && snap.diff) {
-    const what = snap.scope === 'branch'
-      ? `all changes on the current branch (${snap.branch}) compared to ${snap.base}, including uncommitted changes`
-      : 'the uncommitted local changes compared to the latest commit';
-    prompt += `\n\n--- CONTEXT: ${what}, as a unified git diff ---\n` + snap.diff;
-  }
-  return prompt;
+const PLAIN_TEXT_NOTE =
+  'Respond in plain text only. Do not wrap the answer in code fences and do not produce files or attachments.';
+
+// "none": the preset on its own. "diff": metadata lines, the preset, then the diff after "## Git diff".
+// A trailing "## Git diff" heading in the preset is reused (or dropped when nothing is attached).
+const DIFF_HEADING = /\n?^## Git diff\s*$(?![\s\S]*^## Git diff\s*$)/m;
+
+function buildPrompt(presetText, ctx) {
+  let body = presetText.trim();
+  const wantsFiles = body.includes('===FILE:');
+  const hasHeading = DIFF_HEADING.test(body);
+  if (hasHeading) body = body.replace(DIFF_HEADING, '').trim();
+  if (!wantsFiles) body += '\n\n' + PLAIN_TEXT_NOTE;
+  if (!ctx) return body;
+
+  const meta = [];
+  if (ctx.version) meta.push(`Version: ${ctx.version}`);
+  meta.push(`Date: ${localDate()}`);
+  if (ctx.previous) meta.push(`Previous: ${ctx.previous}`);
+  if (ctx.repo) meta.push(`Repo: ${ctx.repo}`);
+  return meta.join('\n') + '\n\n' + body + '\n\n## Git diff\n' + ctx.diff;
 }
 
-async function runPreset(context, memory, presetsDir, preset, version) {
-  const isChangelog = preset.id === CHANGELOG_PRESET;
-  version = String(version || '').trim().replace(/^v/i, '');
-  if (isChangelog && !version) {
-    vscode.window.showWarningMessage('DevAssist: enter a version number before generating a changelog.');
-    return;
-  }
-  const apiKey = await context.secrets.get(API_KEY_SECRET);
-  if (!apiKey) {
-    const pick = await vscode.window.showWarningMessage('DevAssist: set your API key first.', 'Open Settings');
+async function openUntitled(text) {
+  const doc = await vscode.workspace.openTextDocument({ content: text, language: 'plaintext' });
+  await vscode.window.showTextDocument(doc, { preview: false });
+}
+
+async function runPreset(context, presetsDir, preset, selection) {
+  const ai = getAiSettings(context);
+  const apiKey = await context.secrets.get(apiKeySecret(ai.provider));
+  if (!apiKey || !ai.model) {
+    const what = !apiKey ? `an API key for ${ai.providerLabel}` : `a model for ${ai.providerLabel}`;
+    const pick = await vscode.window.showWarningMessage(`DevAssist: set ${what} first.`, 'Open Settings');
     if (pick) vscode.commands.executeCommand('devAssist.openSettings');
     return;
   }
-  const settings = getSettings(context);
+  const model = ai.model;
   const presetText = fs.readFileSync(path.join(presetsDir, preset.id), 'utf8');
+  const attachment = getAttachments(context)[preset.id] === 'diff' ? 'diff' : 'none';
+  const isRelease = preset.id === RELEASE_PRESET;
 
-  const snap = settings.captureMode === 'live' && memory.snapshot ? memory.snapshot : await memory.capture();
-  if (isChangelog) {
-    // A changelog is generated from the diff, so it can't run without one.
-    if (!snap.inRepo) return vscode.window.showWarningMessage('DevAssist: open a git repository to generate a changelog.');
-    if (snap.error) return vscode.window.showWarningMessage(`DevAssist: could not read git changes — ${snap.error}`);
-    if (!snap.diff) return vscode.window.showWarningMessage('DevAssist: no changes were found to build a changelog from.');
-  } else if (snap.error) {
-    const pick = await vscode.window.showWarningMessage(`DevAssist: could not read git changes — ${snap.error}`, 'Run without changes');
-    if (!pick) return;
-  } else if (!snap.inRepo || !snap.diff) {
-    const why = !snap.inRepo ? 'This folder is not a git repository' : 'No changes were found';
-    const pick = await vscode.window.showWarningMessage(`DevAssist: ${why}. Run "${preset.title}" without change context?`, 'Run anyway');
-    if (!pick) return;
+  let ctx = null;
+  let root = await findRepoRoot(workspaceDir());
+  if (attachment === 'diff') {
+    if (!root) return vscode.window.showWarningMessage(`DevAssist: "${preset.title}" attaches a git diff, but this folder is not a git repository.`);
+    selection = selection || UNCOMMITTED;
+    const commits = await listCommits(root);
+    let diff;
+    try {
+      diff = await diffFor(root, selection);
+    } catch (err) {
+      return vscode.window.showErrorMessage(`DevAssist: could not read the git diff — ${err.message}`);
+    }
+    if (!diff) {
+      const what = selection === UNCOMMITTED ? 'There are no uncommitted changes' : 'The selected commit has no changes';
+      return vscode.window.showWarningMessage(`DevAssist: ${what} to send.`);
+    }
+    const version = await versionFor(root, selection, commits);
+    if (isRelease && !version) {
+      return vscode.window.showWarningMessage(
+        'DevAssist: no version found. Put "vX.Y.Z" in the commit message or set "version" in package.json.'
+      );
+    }
+    ctx = {
+      diff,
+      version,
+      previous: await previousVersion(root, selection, commits, version),
+      repo: await githubRepo(root)
+    };
   }
 
-  const prompt = isChangelog
-    ? buildChangelogPrompt(presetText, snap, {
-        version,
-        date: localDate(),
-        previous: await previousVersion(snap.root, version),
-        repo: await githubRepo(snap.root)
-      })
-    : buildPrompt(presetText, snap.error ? null : snap);
+  const prompt = buildPrompt(presetText, ctx);
   const bytes = Buffer.byteLength(prompt);
   if (bytes > LARGE_DIFF) {
     const pick = await vscode.window.showWarningMessage(
-      `DevAssist: this request is ${(bytes / 1024).toFixed(0)} KB. Send it to ${settings.model} anyway?`,
+      `DevAssist: this request is ${(bytes / 1024).toFixed(0)} KB. Send it to ${model} anyway?`,
       { modal: true },
       'Send'
     );
@@ -299,48 +283,155 @@ async function runPreset(context, memory, presetsDir, preset, version) {
   let output;
   try {
     output = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `DevAssist: running "${preset.title}" on ${settings.model}…`, cancellable: true },
-      (_p, token) => gemini.generate({ apiKey, model: settings.model, prompt, token })
+      { location: vscode.ProgressLocation.Notification, title: `DevAssist: running "${preset.title}" on ${model} (${ai.providerLabel})…`, cancellable: true },
+      (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, model, prompt, token })
     );
   } catch (err) {
     vscode.window.showErrorMessage(`DevAssist: ${err.message}`);
     return;
   }
-  if (isChangelog) {
-    // Save each ===FILE: name=== block to <repo>/output/v<version>/<name>, overwriting.
-    const files = splitFiles(output);
-    if (!files.length) {
+
+  // Replies with ===FILE: blocks are saved to <repo>/output/v<version>/ (or output/ without a version).
+  const files = splitFiles(output);
+  const base = root || workspaceDir();
+  if (!files.length || !base) {
+    if (isRelease) {
       vscode.window.showErrorMessage('DevAssist: the model did not return any ===FILE: blocks, so nothing was saved. The raw reply is open in a new tab.');
-      const raw = await vscode.workspace.openTextDocument({ content: output, language: 'plaintext' });
-      await vscode.window.showTextDocument(raw, { preview: false });
-      return;
+    } else if (files.length) {
+      vscode.window.showWarningMessage('DevAssist: open a folder to save the returned files. The raw reply is open in a new tab.');
     }
-    const safe = version.replace(/[^0-9A-Za-z.+_-]/g, '_');
-    const outDir = path.join(snap.root, 'output', `v${safe}`);
-    const written = [];
-    try {
-      fs.mkdirSync(outDir, { recursive: true });
-      for (const f of files) {
-        const p = path.join(outDir, f.name);
-        fs.writeFileSync(p, f.content, 'utf8');
-        written.push(p);
-      }
-    } catch (err) {
-      vscode.window.showErrorMessage(`DevAssist: could not save to ${outDir}: ${err.message}`);
-      return;
+    return openUntitled(output);
+  }
+  const safe = ctx && ctx.version ? 'v' + ctx.version.replace(/[^0-9A-Za-z.+_-]/g, '_') : '';
+  const outDir = path.join(base, 'output', safe);
+  const written = [];
+  try {
+    fs.mkdirSync(outDir, { recursive: true });
+    for (const f of files) {
+      const p = path.join(outDir, f.name);
+      fs.writeFileSync(p, f.content, 'utf8');
+      written.push(p);
     }
-    for (const p of written) {
-      const d = await vscode.workspace.openTextDocument(vscode.Uri.file(p));
-      await vscode.window.showTextDocument(d, { preview: false });
-    }
-    vscode.window.showInformationMessage(
-      `DevAssist: saved ${files.map((f) => f.name).join(' and ')} to output/v${safe}/`
-    );
+  } catch (err) {
+    vscode.window.showErrorMessage(`DevAssist: could not save to ${outDir}: ${err.message}`);
     return;
   }
+  for (const p of written) {
+    const d = await vscode.workspace.openTextDocument(vscode.Uri.file(p));
+    await vscode.window.showTextDocument(d, { preview: false });
+  }
+  vscode.window.showInformationMessage(
+    `DevAssist: saved ${files.map((f) => f.name).join(', ')} to output/${safe ? safe + '/' : ''}`
+  );
+}
 
-  const doc = await vscode.workspace.openTextDocument({ content: output, language: 'plaintext' });
-  await vscode.window.showTextDocument(doc, { preview: false });
+/* ------------------------ Autotag / auto release ----------------------- */
+// Watches the repo's refs. When the latest commit equals its upstream (it has been pushed),
+// tags it vX.Y.Z, pushes the tag, and optionally publishes a GitHub release from
+// output/vX.Y.Z/RELEASE_NOTES.md.
+class AutoRelease {
+  constructor(context) {
+    this.context = context;
+    this.watcher = undefined;
+    this.timer = undefined;
+    this.busy = false;
+    this.handled = new Set(); // commit hashes already processed this session
+  }
+
+  async start() {
+    this.stop();
+    if (!getAutomation(this.context).autoTag) return;
+    const root = await findRepoRoot(workspaceDir());
+    if (!root) return;
+    this.root = root;
+    // Pushing updates refs/remotes/<remote>/<branch>; committing updates HEAD's branch ref.
+    const pattern = new vscode.RelativePattern(root, '.git/{HEAD,packed-refs,refs/heads/**,refs/remotes/**}');
+    this.watcher = vscode.workspace.createFileSystemWatcher(pattern);
+    const schedule = () => {
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.check(), 1500);
+    };
+    this.watcher.onDidChange(schedule);
+    this.watcher.onDidCreate(schedule);
+    this.watcher.onDidDelete(schedule);
+    schedule();
+  }
+
+  stop() {
+    if (this.watcher) this.watcher.dispose();
+    this.watcher = undefined;
+    clearTimeout(this.timer);
+  }
+
+  dispose() {
+    this.stop();
+  }
+
+  async check() {
+    if (this.busy || !getAutomation(this.context).autoTag || !this.root) return;
+    this.busy = true;
+    try {
+      const root = this.root;
+      const st = await pushState(root);
+      if (!st || !st.pushed || this.handled.has(st.hash)) return;
+      this.handled.add(st.hash);
+
+      const commits = await listCommits(root);
+      const version = await versionFor(root, st.hash, commits);
+      if (!version) return; // nothing to tag (no vX.Y.Z in the message or package.json)
+      const tag = `v${version}`;
+
+      const existing = await tagTarget(root, tag);
+      if (existing && existing !== st.hash) {
+        vscode.window.showWarningMessage(`DevAssist: tag ${tag} already exists on another commit, so the latest commit was not tagged.`);
+        return;
+      }
+      if (await remoteHasTag(root, st.remote, tag)) return; // already tagged and pushed
+      try {
+        await createAndPushTag(root, st.remote, tag, st.hash, !!existing);
+      } catch (err) {
+        vscode.window.showErrorMessage(`DevAssist: could not create or push tag ${tag} — ${err.message}`);
+        return;
+      }
+      vscode.window.showInformationMessage(`DevAssist: tagged the latest commit ${tag} and pushed it to ${st.remote}.`);
+
+      if (getAutomation(this.context).autoRelease) await this.release(root, tag, version);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  async release(root, tag, version) {
+    const notesPath = path.join(root, 'output', tag, 'RELEASE_NOTES.md');
+    let body;
+    try {
+      body = fs.readFileSync(notesPath, 'utf8');
+    } catch {
+      vscode.window.showWarningMessage(
+        `DevAssist: no GitHub release created — output/${tag}/RELEASE_NOTES.md was not found. Run Change&ReleaseLog for this commit first.`
+      );
+      return;
+    }
+    const repo = await githubRepo(root);
+    if (!repo) {
+      vscode.window.showWarningMessage('DevAssist: no GitHub release created — the origin remote is not a GitHub repository.');
+      return;
+    }
+    let session;
+    try {
+      session = await vscode.authentication.getSession('github', ['repo'], { createIfNone: true });
+    } catch (err) {
+      vscode.window.showWarningMessage(`DevAssist: no GitHub release created — GitHub sign-in failed (${err.message}).`);
+      return;
+    }
+    try {
+      const url = await createRelease({ token: session.accessToken, repo, tag, name: tag, body });
+      const pick = await vscode.window.showInformationMessage(`DevAssist: published GitHub release ${tag}.`, 'Open');
+      if (pick && url) vscode.env.openExternal(vscode.Uri.parse(url));
+    } catch (err) {
+      vscode.window.showErrorMessage(`DevAssist: could not create GitHub release ${tag} — ${err.message}`);
+    }
+  }
 }
 
 /* ------------------------------ Helpers -------------------------------- */
@@ -420,34 +511,55 @@ class SidebarProvider {
     this.view = undefined;
     this.lastQuery = '';
     this.presetsDir = path.join(context.extensionPath, 'presets');
-    this.memory = new ChangeMemory(context, () => this.refresh());
-    context.subscriptions.push(this.memory);
+    this.gitState = null;
+    this.onSettingsSaved = () => {};
   }
 
-  async sendVersion() {
-    if (this.view) this.view.webview.postMessage({ type: 'version', version: await detectVersion() });
+  // Re-reads repo detection and the commit list, then updates the sidebar.
+  async refreshGit() {
+    this.gitState = await readGitState();
+    this.refresh();
   }
 
   async openSettings() {
     // Make sure the sidebar is visible, then show the settings form inside it.
     await vscode.commands.executeCommand('devAssist.sidebar.focus');
     if (!this.view) return;
-    const apiKey = (await this.context.secrets.get(API_KEY_SECRET)) || '';
-    this.view.webview.postMessage({ type: 'showSettings', apiKey, ...getSettings(this.context) });
+    const g = this.context.globalState;
+    const keys = {};
+    for (const p of PROVIDERS) keys[p.id] = (await this.context.secrets.get(apiKeySecret(p.id))) || '';
+    this.view.webview.postMessage({
+      type: 'showSettings',
+      providers: PROVIDERS.map((p) => ({ id: p.id, label: p.label, defaultModel: p.defaultModel })),
+      provider: getAiSettings(this.context).provider,
+      keys,
+      models: g.get(MODELS_KEY, {}),
+      baseUrl: g.get(CUSTOM_URL_KEY, ''),
+      ...getAutomation(this.context)
+    });
   }
 
   resolveWebviewView(view) {
     this.view = view;
     view.webview.options = { enableScripts: true };
     view.webview.html = getHtml(view.webview.cspSource);
+    view.onDidChangeVisibility(() => { if (view.visible) this.refreshGit(); });
 
     view.webview.onDidReceiveMessage(async (msg) => {
       switch (msg.type) {
         case 'ready':
           this.refresh();
-          if (!this.memory.snapshot) this.memory.applyMode();
-          this.sendVersion();
+          this.refreshGit();
           break;
+        case 'refreshGit':
+          await this.refreshGit();
+          break;
+        case 'setAttachment': {
+          if (!ATTACHMENT_TYPES.includes(msg.value)) return;
+          const map = { ...getAttachments(this.context), [msg.id]: msg.value };
+          await this.context.globalState.update(ATTACHMENTS_KEY, map);
+          break;
+        }
         case 'save': {
           const text = String(msg.content || '');
           if (!text.trim()) {
@@ -484,19 +596,27 @@ class SidebarProvider {
         }
         case 'runPreset': {
           const preset = listPresets(this.presetsDir).find((p) => p.id === msg.id);
-          if (preset) await runPreset(this.context, this.memory, this.presetsDir, preset, msg.version);
+          if (preset) await runPreset(this.context, this.presetsDir, preset, String(msg.commit || UNCOMMITTED));
+          this.refreshGit();
           break;
         }
         case 'saveSettings': {
-          const apiKey = String(msg.apiKey || '');
-          const model = String(msg.model || '').trim() || DEFAULT_MODEL;
-          if (apiKey) await this.context.secrets.store(API_KEY_SECRET, apiKey);
-          else await this.context.secrets.delete(API_KEY_SECRET);
-          await this.context.globalState.update(MODEL_KEY, model);
-          await this.context.globalState.update(BASE_BRANCH_KEY, String(msg.baseBranch || '').trim() || DEFAULTS.baseBranch);
-          await this.context.globalState.update(SCOPE_KEY, SCOPES.includes(msg.diffScope) ? msg.diffScope : DEFAULTS.diffScope);
-          await this.context.globalState.update(CAPTURE_KEY, CAPTURE_MODES.includes(msg.captureMode) ? msg.captureMode : DEFAULTS.captureMode);
-          this.memory.applyMode();
+          const g = this.context.globalState;
+          const keys = msg.keys || {};
+          const models = {};
+          for (const p of PROVIDERS) {
+            const k = String(keys[p.id] || '');
+            if (k) await this.context.secrets.store(apiKeySecret(p.id), k);
+            else await this.context.secrets.delete(apiKeySecret(p.id));
+            const m = String((msg.models || {})[p.id] || '').trim();
+            if (m && m !== p.defaultModel) models[p.id] = m;
+          }
+          await g.update(PROVIDER_KEY, getProvider(msg.provider).id);
+          await g.update(MODELS_KEY, models);
+          await g.update(CUSTOM_URL_KEY, String(msg.baseUrl || '').trim());
+          await g.update(AUTOTAG_KEY, !!msg.autoTag);
+          await g.update(AUTORELEASE_KEY, !!msg.autoTag && !!msg.autoRelease);
+          this.onSettingsSaved();
           this.view.webview.postMessage({ type: 'settingsSaved' });
           break;
         }
@@ -515,7 +635,11 @@ class SidebarProvider {
       type: 'items',
       items: this.store.search(this.lastQuery),
       presets: listPresets(this.presetsDir),
-      git: this.memory.status()
+      attachments: getAttachments(this.context),
+      git: {
+        ...gitStatusText(this.gitState),
+        commits: this.gitState ? this.gitState.commits.map((c) => ({ hash: c.hash, label: `${c.short} ${c.subject}` })) : []
+      }
     });
   }
 }
@@ -524,6 +648,11 @@ class SidebarProvider {
 function activate(context) {
   const store = new Store(path.join(context.globalStorageUri.fsPath, 'items'));
   const sidebar = new SidebarProvider(context, store);
+  migrateSettings(context);
+  const release = new AutoRelease(context);
+  sidebar.onSettingsSaved = () => release.start();
+  release.start();
+  context.subscriptions.push(release);
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider('devAssist.sidebar', sidebar),
@@ -531,8 +660,8 @@ function activate(context) {
     vscode.commands.registerCommand('devAssist.openSettings', () => sidebar.openSettings()),
 
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
-      sidebar.memory.capture();
-      sidebar.sendVersion();
+      sidebar.refreshGit();
+      release.start();
     }),
 
     vscode.commands.registerCommand('devAssist.addFromFile', async () => {
