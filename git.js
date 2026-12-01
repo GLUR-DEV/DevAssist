@@ -177,13 +177,17 @@ async function headHash(root) {
   return (await git(root, ['rev-parse', 'HEAD'])).trim();
 }
 
-// Commits only `file` (even if other files are staged) and returns the new HEAD hash.
-// Returns '' when the file has no changes to commit.
-async function commitFile(root, file, message) {
-  await git(root, ['add', '--', file]);
-  if (!(await git(root, ['diff', '--cached', '--name-only', '--', file])).trim()) return '';
-  await git(root, ['commit', '-m', message, '--only', '--', file]);
+// Commits only `files` (even if other files are staged) and returns the new HEAD hash.
+// Returns '' when none of them has changes to commit.
+async function commitFiles(root, files, message) {
+  await git(root, ['add', '--', ...files]);
+  if (!(await git(root, ['diff', '--cached', '--name-only', '--', ...files])).trim()) return '';
+  await git(root, ['commit', '-m', message, '--only', '--', ...files]);
   return headHash(root);
+}
+
+function commitFile(root, file, message) {
+  return commitFiles(root, [file], message);
 }
 
 async function pushBranch(root, remote, branch) {
@@ -218,7 +222,7 @@ async function readFileAt(root, ref, file) {
 }
 
 module.exports = {
-  trackedFiles, readFileAt, hasLocalChanges, headHash, commitFile, pushBranch,
+  commitFiles, trackedFiles, readFileAt, hasLocalChanges, headHash, commitFile, pushBranch,
   pushState, tagTarget, remoteHasTag, createAndPushTag,
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
 };
