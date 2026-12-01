@@ -215,7 +215,11 @@ function changesSummary(state) {
   const c = state.changes;
   if (!c) return `${state.commits.length} commit(s)`;
   if (!c.files) return `no changes since ${c.base}`;
-  return `${c.files} file${c.files === 1 ? '' : 's'} changed, +${c.insertions} −${c.deletions} since ${c.base}`;
+  const parts = [];
+  if (c.added) parts.push(`${c.added} added`);
+  if (c.deleted) parts.push(`${c.deleted} deleted`);
+  const detail = parts.length ? ` (${parts.join(', ')})` : '';
+  return `${c.files} file${c.files === 1 ? '' : 's'} changed${detail}, (+${c.insertions}, -${c.deletions}) since ${c.base}`;
 }
 
 function gitStatusText(state) {
@@ -276,6 +280,18 @@ function buildPrompt(presetText, ctx) {
 async function openUntitled(text) {
   const doc = await vscode.workspace.openTextDocument({ content: text, language: 'plaintext' });
   await vscode.window.showTextDocument(doc, { preview: false });
+}
+
+// Asks for a version by hand when none could be found. Returns 'X.Y.Z' (no leading v), or '' if cancelled.
+async function promptForVersion(reason) {
+  const value = await vscode.window.showInputBox({
+    title: 'DevAssist: version',
+    prompt: `${reason} Enter the version to use (for example 1.2.3).`,
+    placeHolder: '1.2.3',
+    ignoreFocusOut: true,
+    validateInput: (t) => (/^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/i.test(t.trim()) ? undefined : 'Use a version like 1.2.3 or 1.2.3-beta.1')
+  });
+  return value ? value.trim().replace(/^v/i, '') : '';
 }
 
 // Asks before sending a very large request. Returns false when the person declines.
@@ -398,11 +414,10 @@ async function runPreset(context, presetsDir, preset, selection) {
       const what = selection === UNCOMMITTED ? 'There are no uncommitted changes' : 'The selected commit has no changes';
       return vscode.window.showWarningMessage(`DevAssist: ${what} to send.`);
     }
-    const version = await versionFor(root, selection, commits);
+    let version = await versionFor(root, selection, commits);
     if (isRelease && !version) {
-      return vscode.window.showWarningMessage(
-        'DevAssist: no version found. Put "vX.Y.Z" in the commit message or set "version" in package.json.'
-      );
+      version = await promptForVersion('No version was found in the commit message or package.json.');
+      if (!version) return vscode.window.showWarningMessage('DevAssist: no version was entered, so the release log was not generated.');
     }
     ctx = {
       diff,
@@ -551,10 +566,15 @@ class AutoRelease {
       log(`Checking pushed commit ${shortHash(st.hash)} on ${st.remote}/${st.branch}.`);
 
       const commits = await listCommits(root);
-      const version = await versionFor(root, st.hash, commits);
+      let version = await versionFor(root, st.hash, commits);
       if (!version) {
-        log('Skipped: no vX.Y.Z in the commit message and no "version" in package.json, so there is nothing to tag.');
-        return;
+        log('No vX.Y.Z in the commit message and no "version" in package.json; asking for a version.');
+        version = await promptForVersion(`No version was found for commit ${shortHash(st.hash)}.`);
+        if (!version) {
+          log('Skipped: no version was entered, so there is nothing to tag.');
+          return;
+        }
+        log(`Using the version entered by hand: ${version} (this run only).`);
       }
       const tag = `v${version}`;
 

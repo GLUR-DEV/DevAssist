@@ -221,9 +221,10 @@ async function readFileAt(root, ref, file) {
   return fs.readFileSync(path.join(root, file), 'utf8');
 }
 
-// Size of everything not yet pushed: tracked files changed (unpushed commits + uncommitted edits)
-// versus the upstream branch, like `git diff --shortstat <upstream>`. Falls back to HEAD when the
-// branch has no upstream. Returns null when git can't say (e.g. no commits yet).
+// Size of everything not yet pushed, like `git diff --shortstat <upstream>` plus brand-new untracked
+// files: files changed, how many were added / deleted, and insertions / deletions (an untracked text
+// file counts all its lines as insertions). Falls back to HEAD when the branch has no upstream.
+// Returns null when git can't say (e.g. no commits yet).
 async function changesSincePush(root) {
   let base = 'HEAD';
   let label = 'HEAD (no upstream)';
@@ -231,19 +232,44 @@ async function changesSincePush(root) {
     const up = (await git(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])).trim();
     if (up) { base = up; label = up; }
   } catch { /* no upstream configured */ }
-  let out;
+
+  let status, stat;
   try {
-    out = (await git(root, ['diff', '--shortstat', base])).trim();
+    status = await git(root, ['diff', '--name-status', '--no-renames', base]);
+    stat = (await git(root, ['diff', '--shortstat', '--no-renames', base])).trim();
   } catch {
     return null;
   }
-  const num = (re) => { const m = re.exec(out); return m ? Number(m[1]) : 0; };
-  return {
-    base: label,
-    files: num(/(\d+) files? changed/),
-    insertions: num(/(\d+) insertions?\(\+\)/),
-    deletions: num(/(\d+) deletions?\(-\)/)
-  };
+  let files = 0, added = 0, deleted = 0;
+  for (const line of status.split('\n')) {
+    if (!line.trim()) continue;
+    files++;
+    if (line[0] === 'A') added++;
+    else if (line[0] === 'D') deleted++;
+  }
+  const num = (re) => { const m = re.exec(stat); return m ? Number(m[1]) : 0; };
+  let insertions = num(/(\d+) insertions?\(\+\)/);
+  const deletions = num(/(\d+) deletions?\(-\)/);
+
+  // Brand-new files git doesn't track yet (respecting .gitignore).
+  try {
+    const untracked = (await git(root, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
+    files += untracked.length;
+    added += untracked.length;
+    if (untracked.length <= 2000) {
+      for (const f of untracked) {
+        try {
+          const full = path.join(root, f);
+          if (fs.statSync(full).size > 2 * 1024 * 1024) continue;
+          const text = fs.readFileSync(full, 'utf8');
+          if (!text || text.includes('\0')) continue;
+          insertions += text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+        } catch { /* unreadable: still counted as a file */ }
+      }
+    }
+  } catch { /* leave untracked files out */ }
+
+  return { base: label, files, added, deleted, insertions, deletions };
 }
 
 module.exports = {
