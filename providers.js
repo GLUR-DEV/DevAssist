@@ -17,7 +17,7 @@ function getProvider(id) {
 }
 
 // POST {baseUrl}/chat/completions and return the reply text.
-function openaiChat({ baseUrl, apiKey, model, prompt, token }) {
+function openaiChat({ baseUrl, apiKey, model, prompt, token, temperature }) {
   let url;
   try {
     url = new URL(baseUrl.replace(/\/+$/, '') + '/chat/completions');
@@ -25,7 +25,9 @@ function openaiChat({ baseUrl, apiKey, model, prompt, token }) {
     return Promise.reject(new Error(`Invalid base URL: "${baseUrl}"`));
   }
   if (url.protocol !== 'https:') return Promise.reject(new Error('The base URL must start with https://'));
-  const body = JSON.stringify({ model, messages: [{ role: 'user', content: prompt }] });
+  const payload = { model, messages: [{ role: 'user', content: prompt }] };
+  if (typeof temperature === 'number') payload.temperature = temperature;
+  const body = JSON.stringify(payload);
   const options = {
     method: 'POST',
     hostname: url.hostname,
@@ -68,12 +70,12 @@ function openaiChat({ baseUrl, apiKey, model, prompt, token }) {
   });
 }
 
-function generate({ provider, baseUrl, apiKey, model, prompt, token }) {
+function generate({ provider, baseUrl, apiKey, model, prompt, token, temperature }) {
   const p = getProvider(provider);
-  if (p.type === 'gemini') return gemini.generate({ apiKey, model, prompt, token });
+  if (p.type === 'gemini') return gemini.generate({ apiKey, model, prompt, token, temperature });
   const url = p.id === 'custom' ? baseUrl : p.baseUrl;
   if (!url) return Promise.reject(new Error('Set a base URL for the custom provider in Settings.'));
-  return openaiChat({ baseUrl: url, apiKey, model, prompt, token });
+  return openaiChat({ baseUrl: url, apiKey, model, prompt, token, temperature });
 }
 
 module.exports = { PROVIDERS, getProvider, generate };

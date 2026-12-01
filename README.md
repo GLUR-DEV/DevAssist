@@ -7,7 +7,7 @@ DevAssist is a VS Code extension that saves text and prompts locally.
 - Save raw text and titles from the clipboard or upload `.txt` files directly into local storage.
 - List, open, search, and delete saved items.
 - Run built-in prompt presets using AI providers with optional attachments (`none`, `git diff`, or `project` files).
-- Automatically tag commits, generate release logs, publish GitHub releases, and update `README.md` when pushing code.
+- Automatically tag commits, generate release logs, and publish GitHub releases when pushing code.
 
 ## Installation
 
@@ -35,8 +35,7 @@ DevAssist is a VS Code extension that saves text and prompts locally.
 - `devAssist.autoTag`: Automatically tag pushed commits as `vX.Y.Z`. Default is `false`.
 - `devAssist.autoRelease`: Publish a GitHub release from `output/vX.Y.Z/RELEASE_NOTES.md` after autotagging. Default is `false`.
 - `devAssist.releaseTitle`: Title format for GitHub releases (`version` or `commit`). Default is `version`.
-- `devAssist.autoReadme`: Automatically regenerate and handle `README.md` after autotagging. Default is `false`.
-- `devAssist.readmeMode`: What to do with the generated README (`view`, `commit`, or `push`). Default is `push`.
+- `devAssist.attachments`: Default attachment setting per preset.
 
 ## Presets
 

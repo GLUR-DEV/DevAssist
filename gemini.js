@@ -2,10 +2,10 @@ const https = require('https');
 
 // Calls the Gemini generateContent REST API and returns the response as raw text.
 // Uses Node's https module (VS Code 1.80 runs on a Node version without global fetch).
-function generate({ apiKey, model, prompt, token }) {
-  const body = JSON.stringify({
-    contents: [{ role: 'user', parts: [{ text: prompt }] }]
-  });
+function generate({ apiKey, model, prompt, token, temperature }) {
+  const payload = { contents: [{ role: 'user', parts: [{ text: prompt }] }] };
+  if (typeof temperature === 'number') payload.generationConfig = { temperature };
+  const body = JSON.stringify(payload);
   const options = {
     hostname: 'generativelanguage.googleapis.com',
     path: `/v1beta/models/${encodeURIComponent(model)}:generateContent`,

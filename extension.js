@@ -128,17 +128,18 @@ const AUTOTAG_KEY = 'devAssist.autoTag';
 const AUTORELEASE_KEY = 'devAssist.autoRelease';
 const RELEASE_TITLE_KEY = 'devAssist.releaseTitle'; // 'version' | 'commit'
 const RELEASE_TITLES = ['version', 'commit'];
-const AUTOREADME_KEY = 'devAssist.autoReadme';
-// What the auto flow does with a generated README:
-// 'view' = open in an untitled tab, nothing saved; 'commit' = save + commit; 'push' = save + commit + push.
-const OUTPUT_MODES = ['view', 'commit', 'push'];
-const README_MODE_KEY = 'devAssist.readmeMode'; // default 'push'
 const apiKeySecret = (providerId) => `devAssist.apiKey.${providerId}`;
 const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'diff' | 'none' }
 const ATTACHMENT_TYPES = ['none', 'diff', 'project'];
 const RELEASE_PRESET = 'Change&ReleaseLog.txt'; // needs a version and must return ===FILE: blocks
-const README_PRESET = 'UpdateReadMe.txt'; // gets the current README.md + the diff, returns the new README
+// Preset file names are compared ignoring case and punctuation (UpdateReadme.txt == UpdateReadMe.txt,
+// Change_ReleaseLog.txt == Change&ReleaseLog.txt), so a renamed file is still recognised.
+const presetKey = (id) => String(id || '').toLowerCase().replace(/[^a-z0-9.]/g, '');
+const isPreset = (id, name) => presetKey(id) === presetKey(name);
+const README_PRESET = 'UpdateReadMe.txt'; // gets the current README.md + the diff, returns EDIT blocks that DevAssist applies to README.md
 const CREATE_README_PRESET = 'CreateReadMe.txt'; // gets the whole project, returns a new README
+const README_TEMPERATURE = 0.2; // keep README rewrites close to the original
+const README_DIFF_MAX = 120 * 1024; // diff bytes sent for README updates
 const PROJECT_MAX_FILE = 100 * 1024; // skip single files bigger than this
 const PROJECT_MAX_TOTAL = 400 * 1024; // stop adding file contents beyond this
 const PROJECT_SKIP_PATH = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|README\.md|LICENSE[^/]*)$|\.lock$|(^|\/)(node_modules|output)\//i;
@@ -171,19 +172,13 @@ function getAiSettings(context) {
   };
 }
 
-function outputMode(value, fallback) {
-  return OUTPUT_MODES.includes(value) ? value : fallback;
-}
-
 function getAutomation(context) {
   const autoTag = !!context.globalState.get(AUTOTAG_KEY, false);
   const releaseTitle = context.globalState.get(RELEASE_TITLE_KEY, 'version');
   return {
     autoTag,
     autoRelease: autoTag && !!context.globalState.get(AUTORELEASE_KEY, false),
-    releaseTitle: RELEASE_TITLES.includes(releaseTitle) ? releaseTitle : 'version',
-    autoReadme: autoTag && !!context.globalState.get(AUTOREADME_KEY, false),
-    readmeMode: outputMode(context.globalState.get(README_MODE_KEY), 'push')
+    releaseTitle: RELEASE_TITLES.includes(releaseTitle) ? releaseTitle : 'version'
   };
 }
 
@@ -257,6 +252,236 @@ const PLAIN_TEXT_NOTE =
 // A trailing "## Git diff" heading in the preset is reused (or dropped when nothing is attached).
 const DIFF_HEADING = /\n?^## Git diff\s*$(?![\s\S]*^## Git diff\s*$)/m;
 
+const README_UPDATE_REMINDER = [
+  '## Your task now',
+  'Do NOT output the README. Output only the edits that the git diff makes necessary, using the EDIT block format from the instructions.',
+  '- Each FIND must be copied exactly, whole lines only, from the README between the BEGIN/END README lines above.',
+  '- To insert something, FIND a neighbouring line and repeat it in REPLACE together with the new lines.',
+  '- Fix every README line the diff makes wrong, and document new user-facing behavior the diff adds (commands, settings, presets, UI options, files) as new bullets or steps in the matching existing section, in the style of its neighbors. Touch nothing else. If a Hints section is present, work through every item in it first.',
+  '- Reply NO CHANGES only if you checked the diff and the Hints and every README line is still accurate.',
+  '- Reply with EDIT blocks (or NO CHANGES) only: no code fences, no commentary.'
+].join('\n');
+
+// The README step doesn't need lockfile churn, and a huge diff drowns out the README.
+function trimDiffForReadme(diff) {
+  const sections = diff.split(/^(?=diff --git )/m);
+  const kept = [];
+  let size = 0;
+  let dropped = 0;
+  for (const sec of sections) {
+    const header = /^diff --git a\/(.+?) b\//.exec(sec);
+    if (header && /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml)$|\.lock$/.test(header[1])) continue;
+    if (size + sec.length > README_DIFF_MAX) { dropped++; continue; }
+    size += sec.length;
+    kept.push(sec);
+  }
+  const note = dropped ? `\n\n(${dropped} more changed file(s) were left out because the diff is large.)` : '';
+  return kept.join('').trim() + note;
+}
+
+// Rejects a "README update" that is really a rewrite: lost sections, a big shrink, or many invented sections.
+// Returns '' when the new README looks like an update of the old one, else the reason.
+function readmeRewriteReason(current, next) {
+  const headings = (text) => {
+    const out = [];
+    let fenced = false;
+    for (const line of text.split(/\r?\n/)) {
+      if (/^\s*```/.test(line)) fenced = !fenced;
+      else if (!fenced && /^#{1,6}\s+\S/.test(line)) out.push(line.replace(/^#+\s*/, '').trim().toLowerCase());
+    }
+    return out;
+  };
+  const before = headings(current);
+  const after = headings(next);
+  const missing = before.filter((h) => !after.includes(h));
+  const added = after.filter((h) => !before.includes(h));
+  if (missing.length > Math.max(1, Math.floor(before.length * 0.25))) {
+    return `it dropped ${missing.length} of ${before.length} sections (${missing.slice(0, 4).join(', ')}${missing.length > 4 ? ', …' : ''})`;
+  }
+  if (added.length > Math.max(2, Math.floor(before.length * 0.5))) {
+    return `it added ${added.length} new sections (${added.slice(0, 4).join(', ')}${added.length > 4 ? ', …' : ''})`;
+  }
+  if (current.length > 400 && next.length < current.length * 0.6) {
+    return `it shrank the README from ${current.length} to ${next.length} characters`;
+  }
+  return '';
+}
+
+// ---- README edits ----------------------------------------------------------
+// UpdateReadMe.txt makes the model reply with edit blocks instead of a whole README:
+//   ===EDIT===
+//   FIND:
+//   <whole lines copied from the README>
+//   REPLACE:
+//   <new lines; empty to delete the FIND lines>
+//   ===END EDIT===
+// or the single line NO CHANGES. DevAssist applies them, so untouched lines can never drift.
+function parseReadmeEdits(output) {
+  const text = stripOuterFence(output).replace(/\r\n/g, '\n');
+  const edits = [];
+  const re = /^===EDIT===[ \t]*\n([\s\S]*?)^===END EDIT===[ \t]*$/gm;
+  let m;
+  while ((m = re.exec(text))) {
+    const f = /^FIND:[ \t]*\n([\s\S]*?)\n?^REPLACE:[ \t]*\n?([\s\S]*)$/m.exec(m[1]);
+    if (!f) { edits.push({ error: 'malformed block (needs FIND: and REPLACE:)' }); continue; }
+    edits.push({ find: f[1], replace: f[2].replace(/\n$/, '') });
+  }
+  return { edits, none: !edits.length && /^\s*NO CHANGES\s*$/m.test(text) };
+}
+
+// Applies edits line-wise (trailing whitespace ignored when matching). A FIND must match exactly one
+// place, otherwise that edit is skipped. Keeps the README's line endings.
+function applyReadmeEdits(current, edits) {
+  const crlf = current.includes('\r\n');
+  const lines = current.replace(/\r\n/g, '\n').split('\n');
+  const applied = [];
+  const skipped = [];
+  edits.forEach((e, i) => {
+    const label = `edit ${i + 1}`;
+    if (e.error) { skipped.push(`${label}: ${e.error}`); return; }
+    const find = e.find.split('\n').map((l) => l.trimEnd());
+    while (find.length && !find[0].trim()) find.shift();
+    while (find.length && !find[find.length - 1].trim()) find.pop();
+    if (!find.length) { skipped.push(`${label}: empty FIND`); return; }
+    const hits = [];
+    for (let s = 0; s + find.length <= lines.length; s++) {
+      let ok = true;
+      for (let k = 0; k < find.length; k++) if (lines[s + k].trimEnd() !== find[k]) { ok = false; break; }
+      if (ok) hits.push(s);
+    }
+    if (hits.length !== 1) {
+      skipped.push(`${label}: FIND ${hits.length ? `matched ${hits.length} places` : 'was not found in the README'} ("${find[0].slice(0, 60)}")`);
+      return;
+    }
+    const rep = e.replace === '' ? [] : e.replace.split('\n');
+    if (rep.length === find.length && rep.every((l, k) => l.trimEnd() === find[k])) return; // no-op
+    lines.splice(hits[0], find.length, ...rep);
+    applied.push(label);
+  });
+  return { next: lines.join(crlf ? '\r\n' : '\n'), applied, skipped };
+}
+
+// Run of UpdateReadMe.txt: applies the model's edits to the root README.md in the working tree, so the
+// change can go into the same commit as the code. Nothing is committed or pushed.
+// Besides the model's edits, list items for settings/commands/files that the diff removes are offered
+// for removal (the person confirms), so a weak model can't make the obvious cases get missed.
+async function updateReadmeFile(readmePath, current, output, prompt, diff) {
+  const { edits, none } = parseReadmeEdits(output);
+  let next = current;
+  let applied = [];
+  let skipped = [];
+  if (edits.length) {
+    const r = applyReadmeEdits(current, edits);
+    applied = r.applied;
+    skipped = r.skipped;
+    if (applied.length) {
+      const rewrite = readmeRewriteReason(current, r.next);
+      if (rewrite) {
+        vscode.window.showWarningMessage(`DevAssist: the model's edits would rewrite README.md (${rewrite}), so they were ignored.`);
+        applied = [];
+      } else next = r.next;
+    }
+  }
+
+  let removed = 0;
+  const proposals = readmeStaleLines(next, diff).filter((x) => x.subject);
+  if (proposals.length) {
+    const picks = await vscode.window.showQuickPick(
+      proposals.map((x) => ({ label: x.text.trim().slice(0, 90), description: `line ${x.line}`, detail: `The diff removes or renames: ${x.names.slice(0, 3).join(', ')}`, picked: x.names.some((n) => /^[A-Za-z]+\.[A-Za-z.]+$/.test(n) && !/\.(js|json|md|txt|html|css|vsix)$/i.test(n)), x })),
+      { canPickMany: true, title: 'DevAssist: remove these README lines?', placeHolder: 'Each line documents something the diff removes. Untick any that should stay.', ignoreFocusOut: true }
+    );
+    if (picks && picks.length) {
+      const drop = new Set(picks.map((p) => p.x.text));
+      const crlf = next.includes('\r\n');
+      const kept = next.replace(/\r\n/g, '\n').split('\n').filter((l) => !drop.has(l));
+      removed = picks.length;
+      next = kept.join(crlf ? '\r\n' : '\n');
+    }
+  }
+
+  if (next === current) {
+    if (none) {
+      log('UpdateReadMe: the model replied NO CHANGES.');
+      const pick = await vscode.window.showInformationMessage('DevAssist: the model says README.md needs no changes.', 'Show model reply', 'Show prompt');
+      if (pick === 'Show model reply') await openUntitled(output);
+      else if (pick === 'Show prompt') await openUntitled(prompt || '');
+    } else {
+      log(`UpdateReadMe: nothing applied. ${edits.length} edit(s) parsed, skipped: ${skipped.join('; ') || 'none'}. Reply starts: ${JSON.stringify(output.slice(0, 300))}`);
+      const why = edits.length ? `none of the model's edits matched README.md (${skipped.join('; ')})` : 'the model did not return any ===EDIT=== blocks, so it ignored the instructions';
+      const pick = await vscode.window.showWarningMessage(`DevAssist: README.md was not changed — ${why}.`, 'Show model reply', 'Show prompt');
+      if (pick === 'Show model reply') await openUntitled(output);
+      else if (pick === 'Show prompt') await openUntitled(prompt || '');
+    }
+    return;
+  }
+
+  const dirty = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === readmePath && d.isDirty);
+  if (dirty) return vscode.window.showWarningMessage('DevAssist: README.md has unsaved changes in the editor. Save or close it, then run the preset again.');
+  try {
+    fs.writeFileSync(readmePath, next, 'utf8');
+  } catch (err) {
+    return vscode.window.showErrorMessage(`DevAssist: could not write README.md — ${err.message}`);
+  }
+  const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(readmePath));
+  await vscode.window.showTextDocument(doc, { preview: false });
+  const parts = [];
+  if (applied.length) parts.push(`${applied.length} of ${edits.length} model edit(s)`);
+  if (removed) parts.push(`${removed} stale line(s) removed`);
+  const tail = skipped.length ? ` Skipped: ${skipped.join('; ')}.` : '';
+  vscode.window.showInformationMessage(`DevAssist: README.md updated (${parts.join(', ')}). Review it, then commit it with your changes.${tail}`);
+}
+
+// Text search of the diff for README lines it makes stale. A backticked name in the README that the diff
+// removes (and never re-adds) is "removed or renamed"; a `devAssist.*` name the diff adds that the README
+// doesn't mention may be "new". These are hints for the model and, for removed list items, proposals
+// the person can confirm.
+function diffSides(diff) {
+  const removed = [];
+  const present = [];
+  for (const l of diff.split('\n')) {
+    if (/^-(?!--)/.test(l)) removed.push(l.slice(1));
+    else if (/^[+ ](?!\+\+)/.test(l)) present.push(l.slice(1)); // added or unchanged context: still present
+  }
+  return { rem: removed.join('\n'), add: present.join('\n') };
+}
+
+// [{ line, text, names, subject }] ; `subject` is true when the line is a list item whose first
+// backticked name is one of the removed names (e.g. "- `devAssist.autoReadme`: ...").
+function readmeStaleLines(readme, diff) {
+  const { rem, add } = diffSides(diff);
+  const out = [];
+  let fenced = false;
+  readme.replace(/\r\n/g, '\n').split('\n').forEach((text, i) => {
+    if (/^\s*```/.test(text)) { fenced = !fenced; return; }
+    if (fenced) return;
+    const names = new Set();
+    for (const m of text.matchAll(/`([^`\n]+)`/g)) {
+      const t = m[1].replace(/<[^>]*>/g, '').replace(/[:()]+$/, '').trim();
+      if (t.length >= 5) names.add(t);
+      const last = t.split('.').pop();
+      if (last.length >= 5 && last !== t && !/^(js|json|md|txt|html|css|vsix)$/i.test(last)) names.add(last);
+    }
+    const gone = [...names].filter((n) => rem.includes(n) && !add.includes(n));
+    if (!gone.length) return;
+    const first = /^\s*[-*]\s+`([^`\n]+)`/.exec(text);
+    const key = first ? first[1].replace(/<[^>]*>/g, '').replace(/[:()]+$/, '').trim() : '';
+    const keyLast = key.split('.').pop();
+    out.push({ line: i + 1, text, names: gone, subject: !!key && (gone.includes(key) || gone.includes(keyLast)) });
+  });
+  return out;
+}
+
+function readmeHints(readme, diff) {
+  const { rem, add } = diffSides(diff);
+  const stale = readmeStaleLines(readme, diff).map((x) => `- README line ${x.line}: ${x.text.trim()}\n  (the diff removes or renames: ${x.names.slice(0, 3).join(', ')})`);
+  const fresh = [...new Set((add.match(/devAssist\.[A-Za-z]+/g) || []))]
+    .filter((n) => !readme.includes(n) && !rem.includes(n)).slice(0, 15);
+  const out = [];
+  if (stale.length) out.push('README lines that mention names the diff removes or renames. Each needs an edit (update or remove the line) unless the diff shows it is still accurate:\n' + stale.slice(0, 25).join('\n'));
+  if (fresh.length) out.push('Names the diff adds that the README does not mention. Add them only if the README already documents things of that kind (settings, commands):\n' + fresh.map((n) => '- ' + n).join('\n'));
+  return out.join('\n\n');
+}
+
 function buildPrompt(presetText, ctx) {
   let body = presetText.trim();
   const wantsFiles = body.includes('===FILE:');
@@ -271,9 +496,19 @@ function buildPrompt(presetText, ctx) {
   if (ctx.previous) meta.push(`Previous: ${ctx.previous}`);
   if (ctx.repo) meta.push(`Repo: ${ctx.repo}`);
   let tail = '';
-  if (ctx.readme) tail += '\n\n=====BEGIN README=====\n' + ctx.readme.replace(/\s+$/, '') + '\n=====END README=====';
   if (ctx.project) tail += '\n\n## Project files\n' + ctx.project;
-  if (ctx.diff !== undefined) tail += '\n\n## Git diff\n' + ctx.diff;
+  if (ctx.readme && ctx.diff !== undefined) {
+    // README update: diff first, README LAST, then a closing instruction, so the model's final
+    // context is the file it has to reproduce rather than a wall of source diff.
+    tail += '\n\n## Git diff\n' + trimDiffForReadme(ctx.diff);
+    tail += '\n\n=====BEGIN README=====\n' + ctx.readme.replace(/\s+$/, '') + '\n=====END README=====';
+    const hints = readmeHints(ctx.readme, ctx.diff);
+    if (hints) tail += '\n\n## Hints (found by a text search of the diff; verify against it)\n' + hints;
+    tail += '\n\n' + README_UPDATE_REMINDER;
+  } else {
+    if (ctx.readme) tail += '\n\n=====BEGIN README=====\n' + ctx.readme.replace(/\s+$/, '') + '\n=====END README=====';
+    if (ctx.diff !== undefined) tail += '\n\n## Git diff\n' + ctx.diff;
+  }
   return meta.join('\n') + '\n\n' + body + tail;
 }
 
@@ -393,10 +628,11 @@ async function runPreset(context, presetsDir, preset, selection) {
   }
   const model = ai.model;
   const presetText = fs.readFileSync(path.join(presetsDir, preset.id), 'utf8');
-  const isCreateReadme = preset.id === CREATE_README_PRESET;
+  const isCreateReadme = isPreset(preset.id, CREATE_README_PRESET);
   const stored = getAttachments(context)[preset.id];
-  const attachment = isCreateReadme ? 'project' : stored === 'diff' || stored === 'project' ? stored : 'none';
-  const isRelease = preset.id === RELEASE_PRESET;
+  const isUpdateReadme = isPreset(preset.id, README_PRESET);
+  const attachment = isCreateReadme ? 'project' : isUpdateReadme ? 'diff' : stored === 'diff' || stored === 'project' ? stored : 'none';
+  const isRelease = isPreset(preset.id, RELEASE_PRESET);
 
   let ctx = null;
   let root = await findRepoRoot(workspaceDir());
@@ -425,8 +661,12 @@ async function runPreset(context, presetsDir, preset, selection) {
       previous: await previousVersion(root, selection, commits, version),
       repo: await githubRepo(root)
     };
-    if (preset.id === README_PRESET) {
-      try { ctx.readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8'); } catch { /* no README: sent without one */ }
+    if (isPreset(preset.id, README_PRESET)) {
+      try {
+        ctx.readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+      } catch {
+        return vscode.window.showWarningMessage('DevAssist: no README.md was found in the repository root. Run the CreateReadMe preset first.');
+      }
     }
   } else if (attachment === 'project') {
     if (!root) return vscode.window.showWarningMessage(`DevAssist: "${preset.title}" attaches the project's git-tracked files, but this folder is not a git repository.`);
@@ -447,7 +687,7 @@ async function runPreset(context, presetsDir, preset, selection) {
   try {
     output = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: `DevAssist: running "${preset.title}" on ${model} (${ai.providerLabel})…`, cancellable: true },
-      (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, model, prompt, token })
+      (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, model, prompt, token, temperature: isPreset(preset.id, README_PRESET) ? README_TEMPERATURE : undefined })
     );
   } catch (err) {
     vscode.window.showErrorMessage(`DevAssist: ${err.message}`);
@@ -455,6 +695,27 @@ async function runPreset(context, presetsDir, preset, selection) {
   }
 
   if (isCreateReadme) return saveCreatedReadme(root || workspaceDir(), output);
+
+  if (isPreset(preset.id, README_PRESET) && ctx && ctx.readme !== undefined) {
+    const hints = readmeHints(ctx.readme, ctx.diff);
+    const staleCount = (hints.match(/^- README line/gm) || []).length;
+    log(`UpdateReadMe: prompt ${(Buffer.byteLength(prompt) / 1024).toFixed(0)} KB, ${staleCount} stale-line hint(s). Reply starts: ${JSON.stringify(output.slice(0, 120))}`);
+    if (parseReadmeEdits(output).none && staleCount) {
+      // The model said NO CHANGES although the diff removes names the README still documents: ask once more.
+      log('UpdateReadMe: the model said NO CHANGES but hints exist; asking again with the hints.');
+      const retry = prompt + '\n\n## Correction\nYour previous reply was "NO CHANGES", which is wrong: a text search shows the README lines below mention names that the diff removes or renames. Reply now with ===EDIT=== blocks. For a removed setting, command, or file, FIND its line and leave REPLACE empty. Skip a line only if the diff clearly shows it is still accurate.\n\n' + hints;
+      try {
+        output = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: `DevAssist: checking README hints on ${model}…`, cancellable: true },
+          (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, model, prompt: retry, token, temperature: README_TEMPERATURE })
+        );
+        log(`UpdateReadMe retry reply starts: ${JSON.stringify(output.slice(0, 120))}`);
+      } catch (err) {
+        log(`UpdateReadMe retry failed: ${err.message}`);
+      }
+    }
+    return updateReadmeFile(path.join(root, 'README.md'), ctx.readme, output, prompt, ctx.diff);
+  }
 
   // Replies with ===FILE: blocks are saved to <repo>/output/v<version>/ (or output/ without a version).
   const files = splitFiles(output);
@@ -516,7 +777,7 @@ class AutoRelease {
       return;
     }
     this.root = root;
-    log(`Watching ${root} — autotag: on, auto releaselog: ${auto.autoRelease ? 'on' : 'off'} (title: ${auto.releaseTitle}), autoupdate readme: ${auto.autoReadme ? 'on' : 'off'} (mode: ${auto.readmeMode}).`);
+    log(`Watching ${root} — autotag: on, auto releaselog: ${auto.autoRelease ? 'on' : 'off'} (title: ${auto.releaseTitle}).`);
     // Pushing updates refs/remotes/<remote>/<branch>; committing updates HEAD's branch ref.
     const pattern = new vscode.RelativePattern(root, '.git/{HEAD,packed-refs,refs/heads/**,refs/remotes/**}');
     this.watcher = vscode.workspace.createFileSystemWatcher(pattern);
@@ -565,46 +826,46 @@ class AutoRelease {
       this.handled.add(st.hash);
       log(`Checking pushed commit ${shortHash(st.hash)} on ${st.remote}/${st.branch}.`);
 
+      const auto = getAutomation(this.context);
       const commits = await listCommits(root);
+      const subject = (commits.find((c) => c.hash === st.hash) || {}).subject || '';
+      const run = { head: st.hash }; // the HEAD we expect; moves forward when we commit the README
+
+      // 1. Tag (and release): only when a new tag is created for this commit.
       let version = await versionFor(root, st.hash, commits);
       if (!version) {
         log('No vX.Y.Z in the commit message and no "version" in package.json; asking for a version.');
         version = await promptForVersion(`No version was found for commit ${shortHash(st.hash)}.`);
-        if (!version) {
-          log('Skipped: no version was entered, so there is nothing to tag.');
-          return;
+        log(version ? `Using the version entered by hand: ${version} (this run only).` : 'No version was entered, so tagging and the release are skipped.');
+      }
+      let tag = '';
+      let tagged = false;
+      if (version) {
+        tag = `v${version}`;
+        const existing = await tagTarget(root, tag);
+        if (existing && existing !== st.hash) {
+          log(`Tagging skipped: tag ${tag} already exists locally on a different commit (${shortHash(existing)}).`);
+          // Only worth a toast when this commit's own message names the version (e.g. a forgotten bump).
+          if (/\bv?\d+\.\d+\.\d+/.test(subject)) {
+            vscode.window.showWarningMessage(`DevAssist: tag ${tag} already exists on another commit, so the latest commit was not tagged.`);
+          }
+        } else if (await remoteHasTag(root, st.remote, tag)) {
+          log(`Tagging skipped: tag ${tag} is already on ${st.remote}, so no release is published for it.`);
+        } else {
+          try {
+            await createAndPushTag(root, st.remote, tag, st.hash, !!existing);
+            tagged = true;
+            log(`Tagged ${shortHash(st.hash)} as ${tag} and pushed it to ${st.remote}.`);
+            vscode.window.showInformationMessage(`DevAssist: tagged the latest commit ${tag} and pushed it to ${st.remote}.`);
+          } catch (err) {
+            log(`Failed to create or push tag ${tag}: ${err.message}`);
+            vscode.window.showErrorMessage(`DevAssist: could not create or push tag ${tag} — ${err.message}`);
+          }
         }
-        log(`Using the version entered by hand: ${version} (this run only).`);
       }
-      const tag = `v${version}`;
-
-      const existing = await tagTarget(root, tag);
-      if (existing && existing !== st.hash) {
-        log(`Skipped: tag ${tag} already exists locally on a different commit (${shortHash(existing)}).`);
-        vscode.window.showWarningMessage(`DevAssist: tag ${tag} already exists on another commit, so the latest commit was not tagged.`);
-        return;
-      }
-      if (await remoteHasTag(root, st.remote, tag)) {
-        log(`Skipped: tag ${tag} is already on ${st.remote}, so the release and README steps do not run.`);
-        return;
-      }
-      try {
-        await createAndPushTag(root, st.remote, tag, st.hash, !!existing);
-      } catch (err) {
-        log(`Failed to create or push tag ${tag}: ${err.message}`);
-        vscode.window.showErrorMessage(`DevAssist: could not create or push tag ${tag} — ${err.message}`);
-        return;
-      }
-      log(`Tagged ${shortHash(st.hash)} as ${tag} and pushed it to ${st.remote}.`);
-      vscode.window.showInformationMessage(`DevAssist: tagged the latest commit ${tag} and pushed it to ${st.remote}.`);
-
-      const auto = getAutomation(this.context);
-      const subject = (commits.find((c) => c.hash === st.hash) || {}).subject || '';
-      const run = { head: st.hash }; // the HEAD we expect; moves forward when we commit the README
-      if (auto.autoRelease) await this.release(root, tag, version, subject);
-      else log('Release step skipped: Auto releaselog is off.');
-      if (auto.autoReadme) await this.updateReadme(root, st, tag, version, commits, run, auto.readmeMode);
-      else log('README step skipped: Autoupdate readme is off.');
+      if (!auto.autoRelease) log('Release step skipped: Auto releaselog is off.');
+      else if (!tagged) log('Release step skipped: no new tag was created for this commit.');
+      else await this.release(root, tag, version, subject);
     } catch (err) {
       log(`Unexpected error: ${err && err.stack ? err.stack : err}`);
     } finally {
@@ -651,154 +912,6 @@ class AutoRelease {
     }
   }
 }
-
-/* ----------------------------- Autoupdate README ---------------------------- */
-// Runs UpdateReadMe.txt (current README.md + the tagged commit's diff) and replaces README.md with the
-// reply. When README.md doesn't exist, it warns and skips (CreateReadMe.txt is run by hand).
-// Then, per `mode`: 'view' opens it in an untitled tab (nothing saved), 'commit' saves + commits,
-// 'push' saves + commits + pushes.
-AutoRelease.prototype.updateReadme = async function (root, st, tag, version, commits, run, mode) {
-  const warn = (m) => {
-    log(`README step skipped: ${m}`);
-    vscode.window.showWarningMessage(`DevAssist: README not updated — ${m}`);
-  };
-  log(`README step started (mode: ${mode}).`);
-  const readmePath = path.join(root, 'README.md');
-  let current;
-  try {
-    current = fs.readFileSync(readmePath, 'utf8');
-  } catch {
-    warn('no README.md was found in the repository root. Create one first (for example with the CreateReadMe preset).');
-    return;
-  }
-  log('README.md found; updating it from the commit diff (UpdateReadMe).');
-  if (mode !== 'view') {
-    try {
-      if (await hasLocalChanges(root, 'README.md')) {
-        warn('README.md has uncommitted changes. Commit or discard them first.');
-        return;
-      }
-    } catch (err) {
-      warn(err.message);
-      return;
-    }
-  }
-
-  const ai = getAiSettings(this.context);
-  const apiKey = await this.context.secrets.get(apiKeySecret(ai.provider));
-  if (!apiKey || !ai.model) {
-    warn(`set ${!apiKey ? 'an API key' : 'a model'} for ${ai.providerLabel} in Settings.`);
-    return;
-  }
-  const presetName = README_PRESET;
-  let presetText;
-  try {
-    presetText = fs.readFileSync(path.join(this.context.extensionPath, 'presets', presetName), 'utf8');
-  } catch {
-    warn(`presets/${presetName} was not found.`);
-    return;
-  }
-
-  let diff;
-  try {
-    diff = await diffFor(root, st.hash);
-  } catch (err) {
-    warn(`could not read the git diff (${err.message}).`);
-    return;
-  }
-  if (!diff) {
-    warn('the tagged commit has no changes to send.');
-    return;
-  }
-  const ctx = {
-    diff,
-    version,
-    previous: await previousVersion(root, st.hash, commits, version),
-    repo: await githubRepo(root),
-    readme: current
-  };
-  const prompt = buildPrompt(presetText, ctx);
-  log(`Sending ${(Buffer.byteLength(prompt) / 1024).toFixed(0)} KB to ${ai.model} (${ai.providerLabel}).`);
-  if (!(await confirmLarge(prompt, ai.model))) {
-    log('README step cancelled: the large-request prompt was declined.');
-    return;
-  }
-
-  let output;
-  try {
-    output = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `DevAssist: updating README.md on ${ai.model} (${ai.providerLabel})…`, cancellable: true },
-      (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, model: ai.model, prompt, token })
-    );
-  } catch (err) {
-    log(`README step failed: the model request failed (${err.message}).`);
-    vscode.window.showErrorMessage(`DevAssist: could not update README.md — ${err.message}`);
-    return;
-  }
-  log(`Model replied with ${output.length} characters.`);
-  const next = fitReadme(output, current);
-  if (!next.trim()) {
-    warn('the model returned an empty README.');
-    return;
-  }
-
-  if (mode === 'view') {
-    await openUntitled(next);
-    log('README step finished: opened in an untitled tab; nothing was saved.');
-    return;
-  }
-
-  // HEAD moved while the model was working: committing/pushing now could publish unrelated commits.
-  try {
-    if ((await headHash(root)) !== run.head) {
-      warn('new commits were made while it was generating, so nothing was written.');
-      return;
-    }
-  } catch (err) {
-    warn(err.message);
-    return;
-  }
-
-  try {
-    fs.writeFileSync(readmePath, next, 'utf8');
-  } catch (err) {
-    log(`README step failed: could not write README.md (${err.message}).`);
-    vscode.window.showErrorMessage(`DevAssist: could not write README.md — ${err.message}`);
-    return;
-  }
-  log('Wrote README.md.');
-  let hash;
-  try {
-    hash = await commitFile(root, 'README.md', `Update README for ${tag}`);
-  } catch (err) {
-    log(`README step failed: the commit failed (${err.message}).`);
-    vscode.window.showErrorMessage(`DevAssist: README.md was written but the commit failed — ${err.message}`);
-    return;
-  }
-  if (!hash) {
-    log('README.md is identical to the committed version; nothing to commit.');
-    vscode.window.showInformationMessage('DevAssist: README.md is already up to date.');
-    return;
-  }
-  this.handled.add(hash); // don't treat our own commit as a new release
-  run.head = hash;
-  log(`Committed README.md as ${shortHash(hash)}.`);
-  if (mode !== 'push') {
-    log('README step finished: committed locally (not pushed).');
-    vscode.window.showInformationMessage(`DevAssist: README.md updated and committed.`);
-    return;
-  }
-  log(`Pushing to ${st.remote}/${st.branch}.`);
-  try {
-    await pushBranch(root, st.remote, st.branch);
-  } catch (err) {
-    log(`README step failed: the push failed (${err.message}). The commit exists locally.`);
-    vscode.window.showErrorMessage(`DevAssist: README.md was committed locally, but the push failed — ${err.message}`);
-    return;
-  }
-  log('README step finished: pushed.');
-  vscode.window.showInformationMessage(`DevAssist: README.md updated, committed and pushed to ${st.remote}/${st.branch}.`);
-};
 
 /* ------------------------------ Helpers -------------------------------- */
 function titleFromText(text) {
@@ -1021,9 +1134,7 @@ class SidebarProvider {
           await g.update(AUTOTAG_KEY, !!msg.autoTag);
           await g.update(AUTORELEASE_KEY, !!msg.autoTag && !!msg.autoRelease);
           await g.update(RELEASE_TITLE_KEY, RELEASE_TITLES.includes(msg.releaseTitle) ? msg.releaseTitle : 'version');
-          await g.update(AUTOREADME_KEY, !!msg.autoTag && !!msg.autoReadme);
-          await g.update(README_MODE_KEY, outputMode(msg.readmeMode, 'push'));
-          log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, release title: ${msg.releaseTitle}, autoupdate readme: ${!!msg.autoTag && !!msg.autoReadme}, readme mode: ${outputMode(msg.readmeMode, 'push')}.`);
+          log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, release title: ${msg.releaseTitle}.`);
           this.onSettingsSaved();
           this.view.webview.postMessage({ type: 'settingsSaved' });
           break;

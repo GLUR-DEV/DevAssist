@@ -151,17 +151,6 @@ function getHtml(cspSource) {
       </select>
       <span class="hint">Used for the title of the GitHub release. Applies when Auto releaselog is on.</span>
     </label>
-    <label class="check"><input id="autoReadme" type="checkbox" /> Autoupdate readme
-      <span class="hint">After autotag (and the release, if enabled), regenerate the root README.md with the UpdateReadMe preset and apply the output mode below. Requires Autotag. If README.md is missing, the step warns and is skipped.</span>
-    </label>
-    <label id="readmeModeRow">README output
-      <select id="readmeMode">
-        <option value="view">View (untitled tab, nothing saved)</option>
-        <option value="commit">Commit (save README.md and commit)</option>
-        <option value="push">Commit and push</option>
-      </select>
-      <span class="hint">What happens to the generated README. Applies when Autoupdate readme is on.</span>
-    </label>
     <div class="row">
       <button id="saveSettings" class="primary">Save</button>
       <button id="cancelSettings" class="secondary">Cancel</button>
@@ -317,15 +306,17 @@ function getHtml(cspSource) {
       var att = document.createElement('select');
       att.className = 'attach';
       att.title = 'What to send with this prompt';
-      var fixedProject = p.id === 'CreateReadMe.txt';
-      (fixedProject ? [['project', 'Project files']] : [['none', 'None'], ['diff', 'Git diff'], ['project', 'Project files']]).forEach(function (o) {
+      var key = function (id) { return String(id || '').toLowerCase().replace(/[^a-z0-9.]/g, ''); };
+      var fixedProject = key(p.id) === 'createreadme.txt';
+      var fixedDiff = key(p.id) === 'updatereadme.txt';
+      (fixedProject ? [['project', 'Project files']] : fixedDiff ? [['diff', 'Git diff']] : [['none', 'None'], ['diff', 'Git diff'], ['project', 'Project files']]).forEach(function (o) {
         var opt = document.createElement('option');
         opt.value = o[0];
         opt.textContent = o[1];
         att.appendChild(opt);
       });
-      att.value = fixedProject ? 'project' : (attachments[p.id] === 'diff' || attachments[p.id] === 'project' ? attachments[p.id] : 'none');
-      att.disabled = fixedProject;
+      att.value = fixedProject ? 'project' : fixedDiff ? 'diff' : (attachments[p.id] === 'diff' || attachments[p.id] === 'project' ? attachments[p.id] : 'none');
+      att.disabled = fixedProject || fixedDiff;
       att.addEventListener('change', function () {
         attachments[p.id] = att.value;
         vscode.postMessage({ type: 'setAttachment', id: p.id, value: att.value });
@@ -362,18 +353,12 @@ function getHtml(cspSource) {
     $('autoRelease').disabled = !on;
     if (!on) $('autoRelease').checked = false;
     $('autoRelease').parentNode.classList.toggle('disabled', !on);
-    $('autoReadme').disabled = !on;
-    if (!on) $('autoReadme').checked = false;
-    $('autoReadme').parentNode.classList.toggle('disabled', !on);
     syncReleaseTitle();
   }
   function syncReleaseTitle() {
     var on = $('autoRelease').checked;
     $('releaseTitle').disabled = !on;
     $('releaseTitleRow').style.opacity = on ? '' : '0.55';
-    var rm = $('autoReadme').checked;
-    $('readmeMode').disabled = !rm;
-    $('readmeModeRow').style.opacity = rm ? '' : '0.55';
   }
   $('provider').addEventListener('change', function () {
     stashFields();
@@ -382,7 +367,6 @@ function getHtml(cspSource) {
   });
   $('autoTag').addEventListener('change', syncAutoRelease);
   $('autoRelease').addEventListener('change', syncReleaseTitle);
-  $('autoReadme').addEventListener('change', syncReleaseTitle);
 
   $('saveSettings').addEventListener('click', function () {
     stashFields();
@@ -394,9 +378,7 @@ function getHtml(cspSource) {
       baseUrl: $('baseUrl').value,
       autoTag: $('autoTag').checked,
       autoRelease: $('autoRelease').checked,
-      releaseTitle: $('releaseTitle').value,
-      readmeMode: $('readmeMode').value,
-      autoReadme: $('autoReadme').checked
+      releaseTitle: $('releaseTitle').value
     });
   });
   $('cancelSettings').addEventListener('click', function () { showSettings(false); });
@@ -430,9 +412,7 @@ function getHtml(cspSource) {
       $('baseUrl').value = msg.baseUrl || '';
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
-      $('autoReadme').checked = !!msg.autoReadme;
       $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';
-      $('readmeMode').value = ['view', 'commit', 'push'].indexOf(msg.readmeMode) >= 0 ? msg.readmeMode : 'push';
       syncAutoRelease();
       loadFields();
       showSettings(true);
