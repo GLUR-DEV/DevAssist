@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const { getHtml } = require('./webview');
 const {
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
-  , pushState, tagTarget, remoteHasTag, createAndPushTag, hasLocalChanges, headHash, commitFile, commitFiles, pushBranch, trackedFiles, readFileAt
+  , pushState, tagTarget, remoteHasTag, createAndPushTag, hasLocalChanges, headHash, commitFile, commitFiles, pushBranch, trackedFiles, readFileAt, changesSincePush
 } = require('./git');
 const { PROVIDERS, getProvider, generate } = require('./providers');
 const { createRelease } = require('./github');
@@ -129,10 +129,9 @@ const AUTORELEASE_KEY = 'devAssist.autoRelease';
 const RELEASE_TITLE_KEY = 'devAssist.releaseTitle'; // 'version' | 'commit'
 const RELEASE_TITLES = ['version', 'commit'];
 const AUTOREADME_KEY = 'devAssist.autoReadme';
-// What the auto flow does with a generated release log / README:
+// What the auto flow does with a generated README:
 // 'view' = open in an untitled tab, nothing saved; 'commit' = save + commit; 'push' = save + commit + push.
 const OUTPUT_MODES = ['view', 'commit', 'push'];
-const RELEASELOG_MODE_KEY = 'devAssist.releaseLogMode'; // default 'commit'
 const README_MODE_KEY = 'devAssist.readmeMode'; // default 'push'
 const apiKeySecret = (providerId) => `devAssist.apiKey.${providerId}`;
 const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'diff' | 'none' }
@@ -184,7 +183,6 @@ function getAutomation(context) {
     autoRelease: autoTag && !!context.globalState.get(AUTORELEASE_KEY, false),
     releaseTitle: RELEASE_TITLES.includes(releaseTitle) ? releaseTitle : 'version',
     autoReadme: autoTag && !!context.globalState.get(AUTOREADME_KEY, false),
-    releaseLogMode: outputMode(context.globalState.get(RELEASELOG_MODE_KEY), 'commit'),
     readmeMode: outputMode(context.globalState.get(README_MODE_KEY), 'push')
   };
 }
@@ -203,13 +201,27 @@ function workspaceDir() {
 async function readGitState() {
   const root = await findRepoRoot(workspaceDir());
   if (!root) return { inRepo: false, commits: [] };
-  return { inRepo: true, root, branch: await currentBranch(root), commits: await listCommits(root) };
+  return {
+    inRepo: true,
+    root,
+    branch: await currentBranch(root),
+    commits: await listCommits(root),
+    changes: await changesSincePush(root)
+  };
+}
+
+// "3 files changed, +120 −8 since origin/main" — everything not yet pushed (commits + uncommitted edits).
+function changesSummary(state) {
+  const c = state.changes;
+  if (!c) return `${state.commits.length} commit(s)`;
+  if (!c.files) return `no changes since ${c.base}`;
+  return `${c.files} file${c.files === 1 ? '' : 's'} changed, +${c.insertions} −${c.deletions} since ${c.base}`;
 }
 
 function gitStatusText(state) {
   if (!state) return { inRepo: false, text: 'Checking for a git repository…' };
   if (!state.inRepo) return { inRepo: false, text: 'Not a git repository — "git diff" attachments are unavailable.' };
-  return { inRepo: true, text: `Git repository · ${state.branch || '(no branch)'} · ${state.commits.length} commit(s)` };
+  return { inRepo: true, text: `Git repository · ${state.branch || '(no branch)'} · ${changesSummary(state)}` };
 }
 
 /* ------------------------------ Prompting ------------------------------ */
@@ -465,8 +477,8 @@ async function runPreset(context, presetsDir, preset, selection) {
 
 /* ------------------------ Autotag / auto release ----------------------- */
 // Watches the repo's refs. When the latest commit equals its upstream (it has been pushed),
-// tags it vX.Y.Z, pushes the tag, then (each optional): generates the release log and applies its
-// output mode, publishes a GitHub release from the generated RELEASE_NOTES.md, and updates README.md.
+// tags it vX.Y.Z, pushes the tag, then (each optional): publishes a GitHub release from
+// output/vX.Y.Z/RELEASE_NOTES.md and updates README.md.
 class AutoRelease {
   constructor(context) {
     this.context = context;
@@ -489,7 +501,7 @@ class AutoRelease {
       return;
     }
     this.root = root;
-    log(`Watching ${root} — autotag: on, auto releaselog: ${auto.autoRelease ? 'on' : 'off'} (title: ${auto.releaseTitle}, mode: ${auto.releaseLogMode}), autoupdate readme: ${auto.autoReadme ? 'on' : 'off'} (mode: ${auto.readmeMode}).`);
+    log(`Watching ${root} — autotag: on, auto releaselog: ${auto.autoRelease ? 'on' : 'off'} (title: ${auto.releaseTitle}), autoupdate readme: ${auto.autoReadme ? 'on' : 'off'} (mode: ${auto.readmeMode}).`);
     // Pushing updates refs/remotes/<remote>/<branch>; committing updates HEAD's branch ref.
     const pattern = new vscode.RelativePattern(root, '.git/{HEAD,packed-refs,refs/heads/**,refs/remotes/**}');
     this.watcher = vscode.workspace.createFileSystemWatcher(pattern);
@@ -568,12 +580,9 @@ class AutoRelease {
 
       const auto = getAutomation(this.context);
       const subject = (commits.find((c) => c.hash === st.hash) || {}).subject || '';
-      const run = { head: st.hash }; // the HEAD we expect; moves forward when we commit
-      if (auto.autoRelease) {
-        const notes = await this.releaseLog(root, st, tag, version, commits, run, auto.releaseLogMode);
-        if (notes) await this.release(root, tag, notes, subject);
-        else log('GitHub release skipped: no release notes were produced.');
-      } else log('Release step skipped: Auto releaselog is off.');
+      const run = { head: st.hash }; // the HEAD we expect; moves forward when we commit the README
+      if (auto.autoRelease) await this.release(root, tag, version, subject);
+      else log('Release step skipped: Auto releaselog is off.');
       if (auto.autoReadme) await this.updateReadme(root, st, tag, version, commits, run, auto.readmeMode);
       else log('README step skipped: Autoupdate readme is off.');
     } catch (err) {
@@ -583,7 +592,18 @@ class AutoRelease {
     }
   }
 
-  async release(root, tag, body, subject) {
+  async release(root, tag, version, subject) {
+    const notesPath = path.join(root, 'output', tag, 'RELEASE_NOTES.md');
+    let body;
+    try {
+      body = fs.readFileSync(notesPath, 'utf8');
+    } catch {
+      log(`Release skipped: ${notesPath} was not found. Run Change&ReleaseLog for this commit first.`);
+      vscode.window.showWarningMessage(
+        `DevAssist: no GitHub release created — output/${tag}/RELEASE_NOTES.md was not found. Run Change&ReleaseLog for this commit first.`
+      );
+      return;
+    }
     const repo = await githubRepo(root);
     if (!repo) {
       log('Release skipped: the origin remote is not a GitHub repository.');
@@ -612,133 +632,9 @@ class AutoRelease {
   }
 }
 
-/* ------------------------------ Auto release log ------------------------------ */
-// Runs Change&ReleaseLog.txt on the tagged commit's diff, then applies `mode`:
-//   view   — open each returned file in an untitled tab, nothing saved
-//   commit — save to output/vX.Y.Z/ and commit
-//   push   — save to output/vX.Y.Z/, commit and push
-// Returns the RELEASE_NOTES.md text (used for the GitHub release in every mode), or null.
-AutoRelease.prototype.releaseLog = async function (root, st, tag, version, commits, run, mode) {
-  const skip = (m) => {
-    log(`Release log skipped: ${m}`);
-    vscode.window.showWarningMessage(`DevAssist: release log not generated — ${m}`);
-    return null;
-  };
-  log(`Release log step started (mode: ${mode}).`);
-  const ai = getAiSettings(this.context);
-  const apiKey = await this.context.secrets.get(apiKeySecret(ai.provider));
-  if (!apiKey || !ai.model) return skip(`set ${!apiKey ? 'an API key' : 'a model'} for ${ai.providerLabel} in Settings.`);
-  let presetText;
-  try {
-    presetText = fs.readFileSync(path.join(this.context.extensionPath, 'presets', RELEASE_PRESET), 'utf8');
-  } catch {
-    return skip(`presets/${RELEASE_PRESET} was not found.`);
-  }
-  let diff;
-  try {
-    diff = await diffFor(root, st.hash);
-  } catch (err) {
-    return skip(`could not read the git diff (${err.message}).`);
-  }
-  if (!diff) return skip('the tagged commit has no changes to send.');
-
-  const prompt = buildPrompt(presetText, {
-    diff,
-    version,
-    previous: await previousVersion(root, st.hash, commits, version),
-    repo: await githubRepo(root)
-  });
-  log(`Sending ${(Buffer.byteLength(prompt) / 1024).toFixed(0)} KB to ${ai.model} (${ai.providerLabel}).`);
-  if (!(await confirmLarge(prompt, ai.model))) return skip('the large-request prompt was declined.');
-
-  let output;
-  try {
-    output = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `DevAssist: generating the release log on ${ai.model} (${ai.providerLabel})…`, cancellable: true },
-      (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, model: ai.model, prompt, token })
-    );
-  } catch (err) {
-    log(`Release log failed: the model request failed (${err.message}).`);
-    vscode.window.showErrorMessage(`DevAssist: could not generate the release log — ${err.message}`);
-    return null;
-  }
-  const files = splitFiles(output);
-  const notesFile = files.find((f) => f.name === 'RELEASE_NOTES.md');
-  if (!notesFile) {
-    log('Release log failed: the reply had no ===FILE: RELEASE_NOTES.md=== block. The raw reply is open in a new tab.');
-    vscode.window.showErrorMessage('DevAssist: the release log reply had no RELEASE_NOTES.md block, so nothing was saved. The raw reply is open in a new tab.');
-    await openUntitled(output);
-    return null;
-  }
-  log(`Model returned ${files.length} file(s): ${files.map((f) => f.name).join(', ')}.`);
-
-  if (mode === 'view') {
-    for (const f of files) await openUntitled(f.content);
-    log('Release log opened in untitled tab(s); nothing was saved.');
-    return notesFile.content;
-  }
-
-  // HEAD moved while the model was working: committing/pushing now could publish unrelated commits.
-  try {
-    if ((await headHash(root)) !== run.head) {
-      log('Release log not saved: new commits were made while it was generating.');
-      vscode.window.showWarningMessage('DevAssist: release log not saved — new commits were made while it was generating.');
-      return notesFile.content;
-    }
-  } catch (err) {
-    log(`Release log not saved: ${err.message}`);
-    return notesFile.content;
-  }
-
-  const safe = 'v' + version.replace(/[^0-9A-Za-z.+_-]/g, '_');
-  const outDir = path.join(root, 'output', safe);
-  const rel = [];
-  try {
-    fs.mkdirSync(outDir, { recursive: true });
-    for (const f of files) {
-      const p = path.join(outDir, f.name);
-      fs.writeFileSync(p, f.content, 'utf8');
-      rel.push(path.relative(root, p).split(path.sep).join('/'));
-    }
-  } catch (err) {
-    log(`Release log failed: could not save to ${outDir} (${err.message}).`);
-    vscode.window.showErrorMessage(`DevAssist: could not save the release log to ${outDir}: ${err.message}`);
-    return notesFile.content;
-  }
-  log(`Saved ${rel.join(', ')}.`);
-
-  let hash;
-  try {
-    hash = await commitFiles(root, rel, `Add release log for ${tag}`);
-  } catch (err) {
-    log(`Release log failed: the commit failed (${err.message}). If output/ is in .gitignore, un-ignore it or use View.`);
-    vscode.window.showErrorMessage(`DevAssist: the release log was saved but the commit failed — ${err.message}`);
-    return notesFile.content;
-  }
-  if (!hash) {
-    log('Release log is identical to what is already committed; nothing to commit.');
-    return notesFile.content;
-  }
-  run.head = hash;
-  this.handled.add(hash); // don't treat our own commit as a new release
-  log(`Committed release log as ${shortHash(hash)}.`);
-  if (mode === 'push') {
-    try {
-      await pushBranch(root, st.remote, st.branch);
-      log(`Release log pushed to ${st.remote}/${st.branch}.`);
-    } catch (err) {
-      log(`Release log failed: the push failed (${err.message}). The commit exists locally.`);
-      vscode.window.showErrorMessage(`DevAssist: the release log was committed locally, but the push failed — ${err.message}`);
-      return notesFile.content;
-    }
-  }
-  vscode.window.showInformationMessage(`DevAssist: release log ${mode === 'push' ? 'committed and pushed' : 'committed'} (output/${safe}/).`);
-  return notesFile.content;
-};
-
 /* ----------------------------- Autoupdate README ---------------------------- */
 // Runs UpdateReadMe.txt (current README.md + the tagged commit's diff) and replaces README.md with the
-// reply. When README.md doesn't exist, runs CreateReadMe.txt on the whole project instead.
+// reply. When README.md doesn't exist, it warns and skips (CreateReadMe.txt is run by hand).
 // Then, per `mode`: 'view' opens it in an untitled tab (nothing saved), 'commit' saves + commits,
 // 'push' saves + commits + pushes.
 AutoRelease.prototype.updateReadme = async function (root, st, tag, version, commits, run, mode) {
@@ -748,11 +644,15 @@ AutoRelease.prototype.updateReadme = async function (root, st, tag, version, com
   };
   log(`README step started (mode: ${mode}).`);
   const readmePath = path.join(root, 'README.md');
-  let current = null;
-  try { current = fs.readFileSync(readmePath, 'utf8'); } catch { /* missing: it will be created */ }
-  const creating = current === null;
-  log(creating ? 'README.md not found in the repo root; it will be created from the whole project (CreateReadMe).' : 'README.md found; updating it from the commit diff (UpdateReadMe).');
-  if (!creating && mode !== 'view') {
+  let current;
+  try {
+    current = fs.readFileSync(readmePath, 'utf8');
+  } catch {
+    warn('no README.md was found in the repository root. Create one first (for example with the CreateReadMe preset).');
+    return;
+  }
+  log('README.md found; updating it from the commit diff (UpdateReadMe).');
+  if (mode !== 'view') {
     try {
       if (await hasLocalChanges(root, 'README.md')) {
         warn('README.md has uncommitted changes. Commit or discard them first.');
@@ -770,7 +670,7 @@ AutoRelease.prototype.updateReadme = async function (root, st, tag, version, com
     warn(`set ${!apiKey ? 'an API key' : 'a model'} for ${ai.providerLabel} in Settings.`);
     return;
   }
-  const presetName = creating ? CREATE_README_PRESET : README_PRESET;
+  const presetName = README_PRESET;
   let presetText;
   try {
     presetText = fs.readFileSync(path.join(this.context.extensionPath, 'presets', presetName), 'utf8');
@@ -779,40 +679,24 @@ AutoRelease.prototype.updateReadme = async function (root, st, tag, version, com
     return;
   }
 
-  let ctx;
-  if (creating) {
-    let proj;
-    try {
-      proj = await collectProject(root, st.hash); // the tagged commit, not uncommitted edits
-    } catch (err) {
-      warn(`could not read the project files (${err.message}).`);
-      return;
-    }
-    if (!proj.count) {
-      warn('no readable tracked files were found.');
-      return;
-    }
-    ctx = { project: proj.text, version, repo: await githubRepo(root) };
-  } else {
-    let diff;
-    try {
-      diff = await diffFor(root, st.hash);
-    } catch (err) {
-      warn(`could not read the git diff (${err.message}).`);
-      return;
-    }
-    if (!diff) {
-      warn('the tagged commit has no changes to send.');
-      return;
-    }
-    ctx = {
-      diff,
-      version,
-      previous: await previousVersion(root, st.hash, commits, version),
-      repo: await githubRepo(root),
-      readme: current
-    };
+  let diff;
+  try {
+    diff = await diffFor(root, st.hash);
+  } catch (err) {
+    warn(`could not read the git diff (${err.message}).`);
+    return;
   }
+  if (!diff) {
+    warn('the tagged commit has no changes to send.');
+    return;
+  }
+  const ctx = {
+    diff,
+    version,
+    previous: await previousVersion(root, st.hash, commits, version),
+    repo: await githubRepo(root),
+    readme: current
+  };
   const prompt = buildPrompt(presetText, ctx);
   log(`Sending ${(Buffer.byteLength(prompt) / 1024).toFixed(0)} KB to ${ai.model} (${ai.providerLabel}).`);
   if (!(await confirmLarge(prompt, ai.model))) {
@@ -823,12 +707,12 @@ AutoRelease.prototype.updateReadme = async function (root, st, tag, version, com
   let output;
   try {
     output = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `DevAssist: ${creating ? 'creating' : 'updating'} README.md on ${ai.model} (${ai.providerLabel})…`, cancellable: true },
+      { location: vscode.ProgressLocation.Notification, title: `DevAssist: updating README.md on ${ai.model} (${ai.providerLabel})…`, cancellable: true },
       (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, model: ai.model, prompt, token })
     );
   } catch (err) {
     log(`README step failed: the model request failed (${err.message}).`);
-    vscode.window.showErrorMessage(`DevAssist: could not ${creating ? 'create' : 'update'} README.md — ${err.message}`);
+    vscode.window.showErrorMessage(`DevAssist: could not update README.md — ${err.message}`);
     return;
   }
   log(`Model replied with ${output.length} characters.`);
@@ -865,7 +749,7 @@ AutoRelease.prototype.updateReadme = async function (root, st, tag, version, com
   log('Wrote README.md.');
   let hash;
   try {
-    hash = await commitFile(root, 'README.md', `${creating ? 'Add' : 'Update'} README for ${tag}`);
+    hash = await commitFile(root, 'README.md', `Update README for ${tag}`);
   } catch (err) {
     log(`README step failed: the commit failed (${err.message}).`);
     vscode.window.showErrorMessage(`DevAssist: README.md was written but the commit failed — ${err.message}`);
@@ -881,7 +765,7 @@ AutoRelease.prototype.updateReadme = async function (root, st, tag, version, com
   log(`Committed README.md as ${shortHash(hash)}.`);
   if (mode !== 'push') {
     log('README step finished: committed locally (not pushed).');
-    vscode.window.showInformationMessage(`DevAssist: README.md ${creating ? 'created' : 'updated'} and committed.`);
+    vscode.window.showInformationMessage(`DevAssist: README.md updated and committed.`);
     return;
   }
   log(`Pushing to ${st.remote}/${st.branch}.`);
@@ -893,7 +777,7 @@ AutoRelease.prototype.updateReadme = async function (root, st, tag, version, com
     return;
   }
   log('README step finished: pushed.');
-  vscode.window.showInformationMessage(`DevAssist: README.md ${creating ? 'created' : 'updated'}, committed and pushed to ${st.remote}/${st.branch}.`);
+  vscode.window.showInformationMessage(`DevAssist: README.md updated, committed and pushed to ${st.remote}/${st.branch}.`);
 };
 
 /* ------------------------------ Helpers -------------------------------- */
@@ -974,13 +858,51 @@ class SidebarProvider {
     this.lastQuery = '';
     this.presetsDir = path.join(context.extensionPath, 'presets');
     this.gitState = null;
+    this.gitWatcher = undefined;
+    this.gitTimer = undefined;
+    this.watchedRoot = undefined;
+    this.lastGitLog = '';
     this.onSettingsSaved = () => {};
   }
 
   // Re-reads repo detection and the commit list, then updates the sidebar.
   async refreshGit() {
     this.gitState = await readGitState();
+    const line = this.gitState && this.gitState.inRepo
+      ? `Sidebar git state: ${this.gitState.root} · ${this.gitState.branch || '(no branch)'} · ${changesSummary(this.gitState)} (${this.gitState.commits.length} commit(s) in history).`
+      : 'Sidebar git state: not a git repository.';
+    if (line !== this.lastGitLog) log(line);
+    this.lastGitLog = line;
+    this.watchGit(this.gitState && this.gitState.inRepo ? this.gitState.root : undefined);
     this.refresh();
+  }
+
+  // Keeps the commit list current: re-reads git when HEAD or a branch ref changes
+  // (commit, push, pull, checkout), whether it was done in VS Code, a terminal, or by DevAssist.
+  watchGit(root) {
+    if (root === this.watchedRoot) return;
+    this.unwatchGit();
+    if (!root) return;
+    this.watchedRoot = root;
+    const pattern = new vscode.RelativePattern(root, '.git/{HEAD,packed-refs,refs/heads/**,refs/remotes/**}');
+    this.gitWatcher = vscode.workspace.createFileSystemWatcher(pattern);
+    const schedule = () => this.scheduleGitRefresh();
+    this.gitWatcher.onDidChange(schedule);
+    this.gitWatcher.onDidCreate(schedule);
+    this.gitWatcher.onDidDelete(schedule);
+  }
+
+  // Debounced refreshGit, used for ref changes and for file saves/deletes/renames.
+  scheduleGitRefresh() {
+    clearTimeout(this.gitTimer);
+    this.gitTimer = setTimeout(() => this.refreshGit(), 800);
+  }
+
+  unwatchGit() {
+    if (this.gitWatcher) this.gitWatcher.dispose();
+    this.gitWatcher = undefined;
+    this.watchedRoot = undefined;
+    clearTimeout(this.gitTimer);
   }
 
   async openSettings() {
@@ -1080,9 +1002,8 @@ class SidebarProvider {
           await g.update(AUTORELEASE_KEY, !!msg.autoTag && !!msg.autoRelease);
           await g.update(RELEASE_TITLE_KEY, RELEASE_TITLES.includes(msg.releaseTitle) ? msg.releaseTitle : 'version');
           await g.update(AUTOREADME_KEY, !!msg.autoTag && !!msg.autoReadme);
-          await g.update(RELEASELOG_MODE_KEY, outputMode(msg.releaseLogMode, 'commit'));
           await g.update(README_MODE_KEY, outputMode(msg.readmeMode, 'push'));
-          log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, release title: ${msg.releaseTitle}, autoupdate readme: ${!!msg.autoTag && !!msg.autoReadme}, release log mode: ${outputMode(msg.releaseLogMode, 'commit')}, readme mode: ${outputMode(msg.readmeMode, 'push')}.`);
+          log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, release title: ${msg.releaseTitle}, autoupdate readme: ${!!msg.autoTag && !!msg.autoReadme}, readme mode: ${outputMode(msg.readmeMode, 'push')}.`);
           this.onSettingsSaved();
           this.view.webview.postMessage({ type: 'settingsSaved' });
           break;
@@ -1122,7 +1043,7 @@ function activate(context) {
   const release = new AutoRelease(context);
   sidebar.onSettingsSaved = () => release.start();
   release.start();
-  context.subscriptions.push(release);
+  context.subscriptions.push(release, { dispose: () => sidebar.unwatchGit() });
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider('devAssist.sidebar', sidebar),
@@ -1133,6 +1054,11 @@ function activate(context) {
       sidebar.refreshGit();
       release.start();
     }),
+
+    // Edits change "files changed since the last push", so refresh the sidebar when files are saved.
+    vscode.workspace.onDidSaveTextDocument(() => sidebar.scheduleGitRefresh()),
+    vscode.workspace.onDidDeleteFiles(() => sidebar.scheduleGitRefresh()),
+    vscode.workspace.onDidRenameFiles(() => sidebar.scheduleGitRefresh()),
 
     vscode.commands.registerCommand('devAssist.addFromFile', async () => {
       await addFromFiles(store);

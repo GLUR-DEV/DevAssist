@@ -221,8 +221,33 @@ async function readFileAt(root, ref, file) {
   return fs.readFileSync(path.join(root, file), 'utf8');
 }
 
+// Size of everything not yet pushed: tracked files changed (unpushed commits + uncommitted edits)
+// versus the upstream branch, like `git diff --shortstat <upstream>`. Falls back to HEAD when the
+// branch has no upstream. Returns null when git can't say (e.g. no commits yet).
+async function changesSincePush(root) {
+  let base = 'HEAD';
+  let label = 'HEAD (no upstream)';
+  try {
+    const up = (await git(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])).trim();
+    if (up) { base = up; label = up; }
+  } catch { /* no upstream configured */ }
+  let out;
+  try {
+    out = (await git(root, ['diff', '--shortstat', base])).trim();
+  } catch {
+    return null;
+  }
+  const num = (re) => { const m = re.exec(out); return m ? Number(m[1]) : 0; };
+  return {
+    base: label,
+    files: num(/(\d+) files? changed/),
+    insertions: num(/(\d+) insertions?\(\+\)/),
+    deletions: num(/(\d+) deletions?\(-\)/)
+  };
+}
+
 module.exports = {
-  commitFiles, trackedFiles, readFileAt, hasLocalChanges, headHash, commitFile, pushBranch,
+  changesSincePush, commitFiles, trackedFiles, readFileAt, hasLocalChanges, headHash, commitFile, pushBranch,
   pushState, tagTarget, remoteHasTag, createAndPushTag,
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
 };

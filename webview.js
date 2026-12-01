@@ -142,7 +142,7 @@ function getHtml(cspSource) {
       <span class="hint">When the latest commit is pushed, tag it vX.Y.Z (from the commit message or package.json) and push the tag.</span>
     </label>
     <label class="check"><input id="autoRelease" type="checkbox" /> Auto releaselog
-      <span class="hint">After autotag, generate the release log (Change&ReleaseLog preset), apply the output mode below, then publish a GitHub release from its RELEASE_NOTES.md. Requires Autotag.</span>
+      <span class="hint">After autotag, publish a GitHub release from output/vX.Y.Z/RELEASE_NOTES.md. Requires Autotag.</span>
     </label>
     <label id="releaseTitleRow">Release title
       <select id="releaseTitle">
@@ -151,16 +151,8 @@ function getHtml(cspSource) {
       </select>
       <span class="hint">Used for the title of the GitHub release. Applies when Auto releaselog is on.</span>
     </label>
-    <label id="releaseLogModeRow">Release log output
-      <select id="releaseLogMode">
-        <option value="view">View (untitled tab, nothing saved)</option>
-        <option value="commit">Commit (save to output/vX.Y.Z/ and commit)</option>
-        <option value="push">Commit and push</option>
-      </select>
-      <span class="hint">What happens to the generated release log files. The GitHub release is published in every mode. Applies when Auto releaselog is on.</span>
-    </label>
     <label class="check"><input id="autoReadme" type="checkbox" /> Autoupdate readme
-      <span class="hint">After autotag (and the release, if enabled), regenerate the root README.md with the UpdateReadMe preset and apply the output mode below. Requires Autotag. If README.md is missing, it is created from the whole project (CreateReadMe preset).</span>
+      <span class="hint">After autotag (and the release, if enabled), regenerate the root README.md with the UpdateReadMe preset and apply the output mode below. Requires Autotag. If README.md is missing, the step warns and is skipped.</span>
     </label>
     <label id="readmeModeRow">README output
       <select id="readmeMode">
@@ -379,8 +371,6 @@ function getHtml(cspSource) {
     var on = $('autoRelease').checked;
     $('releaseTitle').disabled = !on;
     $('releaseTitleRow').style.opacity = on ? '' : '0.55';
-    $('releaseLogMode').disabled = !on;
-    $('releaseLogModeRow').style.opacity = on ? '' : '0.55';
     var rm = $('autoReadme').checked;
     $('readmeMode').disabled = !rm;
     $('readmeModeRow').style.opacity = rm ? '' : '0.55';
@@ -405,7 +395,6 @@ function getHtml(cspSource) {
       autoTag: $('autoTag').checked,
       autoRelease: $('autoRelease').checked,
       releaseTitle: $('releaseTitle').value,
-      releaseLogMode: $('releaseLogMode').value,
       readmeMode: $('readmeMode').value,
       autoReadme: $('autoReadme').checked
     });
@@ -443,7 +432,6 @@ function getHtml(cspSource) {
       $('autoRelease').checked = !!msg.autoRelease;
       $('autoReadme').checked = !!msg.autoReadme;
       $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';
-      $('releaseLogMode').value = ['view', 'commit', 'push'].indexOf(msg.releaseLogMode) >= 0 ? msg.releaseLogMode : 'commit';
       $('readmeMode').value = ['view', 'commit', 'push'].indexOf(msg.readmeMode) >= 0 ? msg.readmeMode : 'push';
       syncAutoRelease();
       loadFields();
