@@ -9,7 +9,7 @@ DevAssist saves pasted text and `.txt` uploads locally inside VS Code, then lets
 - Run prompt presets with an attachment of none, the git diff, the project files, or both.
 - Choose the diff source in the sidebar: uncommitted changes or any commit in history.
 - Configure provider, API keys, models, base URL, README location, autotag, and auto release in the sidebar Settings form.
-- When a commit is pushed, the automation watches git refs, tags it `vX.Y.Z`, pushes the tag, and optionally publishes a GitHub release from `output/vX.Y.Z/RELEASE_NOTES.md`.
+- When a commit is pushed, the automation watches git refs, tags it `vX.Y.Z`, pushes the tag, and optionally publishes a GitHub release from `output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md`.
 
 ## Installation
 
@@ -26,12 +26,12 @@ Paste text into the content box, enter a title, and click **Save**. Or click **U
 The sidebar list shows every saved item with its title, size, and source. Click **Open** to view an item, type in the search box to filter titles and contents, or click **Delete** to remove an item. The Command Palette also offers `devAssist.list`, `devAssist.search`, and `devAssist.delete`.
 
 **Git panel and commit picker**
-The sidebar shows the current branch and a summary of unpushed changes. Use the **Git diff from** dropdown to run a preset against uncommitted changes or a selected commit.
+The sidebar shows the current branch and a summary of unpushed changes. Use the **Git diff from** dropdown to run a preset against uncommitted changes or a selected commit. Optionally enter a **Version override** to use instead of the version detected from the commit or `package.json`.
 
 **Run a preset**
 Pick a preset, choose what to attach (none, git diff, project files, or both), and click **Run**. Prompts, diffs, and project files are sent to the selected AI provider.
 
-- `presets/Change&ReleaseLog.txt` attaches the git diff and writes `CHANGELOG.md` and `RELEASE_NOTES.md` to `output/v<version>/` (or `output/` when no version is found), then opens them.
+- `presets/Change&ReleaseLog.txt` attaches the git diff and writes `CHANGELOG-vX-Y-Z.md` and `RELEASE_NOTES-vX-Y-Z.md` to `output/v<version>/` (or `output/` when no version is found), then opens them.
 - `presets/CheckReadme.txt` attaches the README and project files and opens an audit report in a new tab. The README is not changed.
 - `presets/CommitMessage.txt` attaches the git diff and opens a generated commit message in a new tab.
 - `presets/CreateReadme.txt` attaches the project files and creates or replaces `README.md`, asking before replacing an existing file.
@@ -59,7 +59,7 @@ Settings are stored by the extension and changed in the sidebar Settings form.
 
 Each preset file in `presets/` is a prompt with an optional `.json` config that sets its attachments, default attachment, provider, and model.
 
-- `presets/Change&ReleaseLog.txt`: sends the git diff. Writes `CHANGELOG.md` and `RELEASE_NOTES.md` under `output/v<version>/`. Provider Google Gemini, model `gemini-3.5-flash-lite`.
+- `presets/Change&ReleaseLog.txt`: sends the git diff. Writes `CHANGELOG-vX-Y-Z.md` and `RELEASE_NOTES-vX-Y-Z.md` under `output/v<version>/`. Provider Google Gemini, model `gemini-3.5-flash-lite`.
 - `presets/CheckReadme.txt`: sends the README and project files. Returns an audit report in a new tab; does not touch the README.
 - `presets/CommitMessage.txt`: sends the git diff. Returns a commit message in a new tab. Provider Google Gemini, model `gemini-3.5-flash-lite`.
 - `presets/CreateReadme.txt`: sends the project files. Creates or replaces `README.md`. Provider OpenRouter, model `nvidia/nemotron-3.5-super-vl:free`.

@@ -627,6 +627,26 @@ async function openUntitled(text, language) {
   await vscode.window.showTextDocument(doc, { preview: false });
 }
 
+// Version override from the sidebar. '' = none given, null = invalid, else 'X.Y.Z' (no leading v).
+const VERSION_RE_FULL = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/i;
+function normalizeVersion(text) {
+  const t = String(text || '').trim();
+  if (!t) return '';
+  return VERSION_RE_FULL.test(t) ? t.replace(/^v/i, '') : null;
+}
+
+// 'v1-2-3' for 1.2.3 (used in output file names, e.g. CHANGELOG-v1-2-3.md).
+function versionSlug(version) {
+  return 'v' + String(version).replace(/[^0-9A-Za-z]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+// The changelog and release notes carry their version in the file name; other files keep their name.
+function versionedName(name, version) {
+  if (!version) return name;
+  const m = /^(CHANGELOG|RELEASE_NOTES)(\.md)$/i.exec(name);
+  return m ? `${m[1].toUpperCase()}-${versionSlug(version)}${m[2]}` : name;
+}
+
 // Asks for a version by hand when none could be found. Returns 'X.Y.Z' (no leading v), or '' if cancelled.
 async function promptForVersion(reason) {
   const value = await vscode.window.showInputBox({
@@ -727,7 +747,11 @@ async function saveCreatedReadme(target, output) {
   vscode.window.showInformationMessage(`DevAssist: ${previous === null ? 'created' : 'replaced'} ${path.basename(target)}.`);
 }
 
-async function runPreset(context, presetsDir, preset, selection) {
+async function runPreset(context, presetsDir, preset, selection, versionOverride) {
+  const override = normalizeVersion(versionOverride);
+  if (override === null) {
+    return vscode.window.showWarningMessage('DevAssist: the version override must look like 1.2.3 or 1.2.3-beta.1.');
+  }
   const ai = resolvePresetAi(context, preset);
   const apiKey = await context.secrets.get(apiKeySecret(ai.provider));
   if (!apiKey || !ai.model) {
@@ -762,9 +786,9 @@ async function runPreset(context, presetsDir, preset, selection) {
       const what = selection === UNCOMMITTED ? 'There are no uncommitted changes' : 'The selected commit has no changes';
       return vscode.window.showWarningMessage(`DevAssist: ${what} to send.`);
     }
-    let version = await versionFor(root, selection, commits);
+    let version = override || (await versionFor(root, selection, commits));
     if (isRelease && !version) {
-      version = await promptForVersion('No version was found in the commit message or package.json.');
+      version = await promptForVersion('No version was found in the commit message or package.json (or enter a Version override in the sidebar).');
       if (!version) return vscode.window.showWarningMessage('DevAssist: no version was entered, so the release log was not generated.');
     }
     ctx = {
@@ -792,7 +816,7 @@ async function runPreset(context, presetsDir, preset, selection) {
       return vscode.window.showErrorMessage(`DevAssist: could not read the project files — ${err.message}`);
     }
     if (!proj.count) return vscode.window.showWarningMessage('DevAssist: no readable tracked files were found to send.');
-    ctx = ctx || { version: await versionFor(root, UNCOMMITTED, []), repo: await githubRepo(root) };
+    ctx = ctx || { version: override || (await versionFor(root, UNCOMMITTED, [])), repo: await githubRepo(root) };
     ctx.project = proj.text;
     if (isCheckReadme || isUpdateReadme) {
       try {
@@ -859,12 +883,15 @@ async function runPreset(context, presetsDir, preset, selection) {
   const safe = ctx && ctx.version ? 'v' + ctx.version.replace(/[^0-9A-Za-z.+_-]/g, '_') : '';
   const outDir = path.join(base, 'output', safe);
   const written = [];
+  const names = [];
   try {
     fs.mkdirSync(outDir, { recursive: true });
     for (const f of files) {
-      const p = path.join(outDir, f.name);
+      const name = versionedName(f.name, ctx && ctx.version); // CHANGELOG-vX-Y-Z.md, RELEASE_NOTES-vX-Y-Z.md
+      const p = path.join(outDir, name);
       fs.writeFileSync(p, f.content, 'utf8');
       written.push(p);
+      names.push(name);
     }
   } catch (err) {
     vscode.window.showErrorMessage(`DevAssist: could not save to ${outDir}: ${err.message}`);
@@ -875,14 +902,14 @@ async function runPreset(context, presetsDir, preset, selection) {
     await vscode.window.showTextDocument(d, { preview: false });
   }
   vscode.window.showInformationMessage(
-    `DevAssist: saved ${files.map((f) => f.name).join(', ')} to output/${safe ? safe + '/' : ''}`
+    `DevAssist: saved ${names.join(', ')} to output/${safe ? safe + '/' : ''}`
   );
 }
 
 /* ------------------------ Autotag / auto release ----------------------- */
 // Watches the repo's refs. When the latest commit equals its upstream (it has been pushed),
 // tags it vX.Y.Z, pushes the tag, then (optional) publishes a GitHub release from
-// output/vX.Y.Z/RELEASE_NOTES.md.
+// output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md.
 class AutoRelease {
   constructor(context) {
     this.context = context;
@@ -1002,16 +1029,21 @@ class AutoRelease {
   }
 
   async release(root, tag, version, subject) {
-    const notesPath = path.join(root, 'output', tag, 'RELEASE_NOTES.md');
+    const notesName = versionedName('RELEASE_NOTES.md', version);
+    const notesPath = path.join(root, 'output', tag, notesName);
     let body;
     try {
       body = fs.readFileSync(notesPath, 'utf8');
     } catch {
-      log(`Release skipped: ${notesPath} was not found. Run Change&ReleaseLog for this commit first.`);
-      vscode.window.showWarningMessage(
-        `DevAssist: no GitHub release created — output/${tag}/RELEASE_NOTES.md was not found. Run Change&ReleaseLog for this commit first.`
-      );
-      return;
+      try {
+        body = fs.readFileSync(path.join(root, 'output', tag, 'RELEASE_NOTES.md'), 'utf8'); // notes saved before v0.8.3
+      } catch {
+        log(`Release skipped: ${notesPath} was not found. Run Change&ReleaseLog for this commit first.`);
+        vscode.window.showWarningMessage(
+          `DevAssist: no GitHub release created — output/${tag}/${notesName} was not found. Run Change&ReleaseLog for this commit first.`
+        );
+        return;
+      }
     }
     const repo = await githubRepo(root);
     if (!repo) {
@@ -1252,7 +1284,7 @@ class SidebarProvider {
         }
         case 'runPreset': {
           const preset = listPresets(this.presetsDir).find((p) => p.id === msg.id);
-          if (preset) await runPreset(this.context, this.presetsDir, preset, String(msg.commit || UNCOMMITTED));
+          if (preset) await runPreset(this.context, this.presetsDir, preset, String(msg.commit || UNCOMMITTED), String(msg.version || ''));
           this.refreshGit();
           break;
         }

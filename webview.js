@@ -111,6 +111,7 @@ function getHtml(cspSource) {
   .commitpick { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; font-size: 0.9em; }
   .commitpick .row { gap: 4px; }
   .commitpick select { flex: 1; min-width: 0; }
+  .commitpick .hint { margin-top: 2px; }
   .actions.model-row { flex-wrap: wrap; align-items: center; }
   .actions .model-in { flex: 1; min-width: 90px; width: auto; padding: 2px 4px; font-size: 0.85em; }
   .actions select.attach { width: auto; margin-left: auto; padding: 2px 4px; font-size: 0.85em; }
@@ -144,7 +145,7 @@ function getHtml(cspSource) {
       <span class="hint">When the latest commit is pushed, tag it vX.Y.Z (from the commit message or package.json) and push the tag.</span>
     </label>
     <label class="check"><input id="autoRelease" type="checkbox" /> Auto releaselog
-      <span class="hint">After autotag, publish a GitHub release from output/vX.Y.Z/RELEASE_NOTES.md. Requires Autotag.</span>
+      <span class="hint">After autotag, publish a GitHub release from output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md. Requires Autotag.</span>
     </label>
     <label id="releaseTitleRow">Release title
       <select id="releaseTitle">
@@ -184,6 +185,9 @@ function getHtml(cspSource) {
       <select id="commit"><option value="uncommitted">Uncommitted changes</option></select>
       <button id="refreshGit" class="ghost" title="Reload commits">↻</button>
     </div>
+    <label for="versionOverride">Version override <span class="hint">(optional)</span></label>
+    <input id="versionOverride" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. 0.8.3" />
+    <span class="hint">Used instead of the version found in the commit or package.json, and instead of the version prompt. Leave empty to detect it.</span>
   </div>
 
   <div class="section-head"><span>Saved</span><span id="count" class="count">0</span></div>
@@ -213,6 +217,15 @@ function getHtml(cspSource) {
 
   titleEl.addEventListener('input', function () { titleEl.classList.remove('invalid'); });
   $('refreshGit').addEventListener('click', function () { vscode.postMessage({ type: 'refreshGit' }); });
+
+  // Version override: optional X.Y.Z (leading v allowed), remembered while the sidebar is reloaded.
+  var versionEl = $('versionOverride');
+  var VERSION_OK = /^v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.]+)?$/i;
+  versionEl.value = (vscode.getState() || {}).versionOverride || '';
+  versionEl.addEventListener('input', function () {
+    versionEl.classList.remove('invalid');
+    vscode.setState({ versionOverride: versionEl.value });
+  });
 
   var attachments = {};
   var presetModels = {};
@@ -308,7 +321,14 @@ function getHtml(cspSource) {
       var actions = document.createElement('div');
       actions.className = 'actions';
       actions.appendChild(ghost('Run', '', function () {
-        vscode.postMessage({ type: 'runPreset', id: p.id, commit: $('commit').value });
+        var ver = versionEl.value.trim();
+        if (ver && !VERSION_OK.test(ver)) {
+          versionEl.classList.add('invalid');
+          versionEl.focus();
+          setStatus('Version override must look like 1.2.3 or 1.2.3-beta.1.', 'err');
+          return;
+        }
+        vscode.postMessage({ type: 'runPreset', id: p.id, commit: $('commit').value, version: ver });
       }));
       actions.appendChild(ghost('Open', '', function () { vscode.postMessage({ type: 'openPreset', id: p.id }); }));
       var lbl = document.createElement('span');
