@@ -315,8 +315,8 @@ function getHtml(cspSource) {
       lbl.className = 'attach-label';
       lbl.textContent = 'Attachments';
       actions.appendChild(lbl);
-      var cfg = p.config || { attachments: ['none', 'diff', 'project'], defaultAttachment: 'none' };
-      var attLabels = { none: 'None', diff: 'Git diff', project: 'Project files' };
+      var cfg = p.config || { attachments: ['none', 'diff', 'project', 'diff+project'], defaultAttachment: 'none' };
+      var attLabels = { none: 'None', diff: 'Git diff', project: 'Project files', 'diff+project': 'Git diff + project files' };
       var att = document.createElement('select');
       att.className = 'attach';
       att.title = 'What to send with this prompt';

@@ -103,14 +103,27 @@ class Store {
 // The file name (without .txt) is used as the title. Each preset may have a JSON file with the same
 // name (CreateReadMe.txt -> CreateReadMe.json; case and punctuation are ignored) that defines its parameters:
 //   {
-//     "attachments": ["diff", "project"],  // attachment choices offered, in order: "none", "diff", "project"
-//     "defaultAttachment": "diff",         // used until the person picks another (must be one of the above)
+//     "attachments": ["diff", "project"],  // attachments the preset can use: "diff", "project" (and "none" to also offer no attachment)
+//                                          // ["diff", "project"] gives 3 dropdown items: Git diff, Project files, Git diff + project files;
+//                                          // a single attachment locks the dropdown. At most 2 attachments are ever combined.
+//     "defaultAttachment": "diff",         // used until the person picks another: one of the dropdown items, e.g. "diff", "project", "diff+project"
 //     "provider": "",                      // default AI provider for this preset ("" = the one in Settings)
 //     "model": ""                          // default model for this preset ("" = the one set for the provider)
 //   }
-// Without a JSON file every attachment is offered, the default is "none", and Settings decide provider and model.
+// Without a JSON file every choice is offered, the default is "none", and Settings decide provider and model.
+// Turns a preset JSON's "attachments" list into the dropdown items. Only "diff" and "project" are real
+// attachments, so at most two can ever be combined: ["diff","project"] -> diff, project, diff+project.
+function attachmentChoices(list) {
+  const real = ['diff', 'project'].filter((a) => list.includes(a)).sort((a, b) => list.indexOf(a) - list.indexOf(b));
+  const choices = [];
+  if (list.includes('none')) choices.push('none');
+  choices.push(...real);
+  if (real.length === 2) choices.push(ATTACH_BOTH);
+  return choices;
+}
+
 function readPresetConfig(presetsDir, files, txtName) {
-  const cfg = { attachments: ['none', 'diff', 'project'], defaultAttachment: 'none', provider: '', model: '' };
+  const cfg = { attachments: ATTACHMENT_CHOICES.slice(), defaultAttachment: 'none', provider: '', model: '' };
   const want = presetKey(path.basename(txtName, path.extname(txtName)) + '.json');
   const jf = files.find((f) => presetKey(f) === want);
   if (!jf) return cfg;
@@ -121,7 +134,7 @@ function readPresetConfig(presetsDir, files, txtName) {
     return cfg;
   }
   if (!raw || typeof raw !== 'object') return cfg;
-  const list = Array.isArray(raw.attachments) ? [...new Set(raw.attachments.filter((a) => ATTACHMENT_TYPES.includes(a)))] : [];
+  const list = Array.isArray(raw.attachments) ? attachmentChoices(raw.attachments) : [];
   if (list.length) cfg.attachments = list;
   cfg.defaultAttachment = cfg.attachments.includes(raw.defaultAttachment) ? raw.defaultAttachment : cfg.attachments[0];
   if (typeof raw.provider === 'string' && PROVIDERS.some((p) => p.id === raw.provider)) cfg.provider = raw.provider;
@@ -158,9 +171,10 @@ const AUTORELEASE_KEY = 'devAssist.autoRelease';
 const RELEASE_TITLE_KEY = 'devAssist.releaseTitle'; // 'version' | 'commit'
 const RELEASE_TITLES = ['version', 'commit'];
 const apiKeySecret = (providerId) => `devAssist.apiKey.${providerId}`;
-const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'none' | 'diff' | 'project' }
+const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'none' | 'diff' | 'project' | 'diff+project' }
 const PRESET_MODELS_KEY = 'devAssist.presetModels'; // { [presetId]: { provider, model } } sidebar overrides
-const ATTACHMENT_TYPES = ['none', 'diff', 'project'];
+const ATTACH_BOTH = 'diff+project';
+const ATTACHMENT_CHOICES = ['none', 'diff', 'project', ATTACH_BOTH]; // every value the attachments dropdown can hold
 const RELEASE_PRESET = 'Change&ReleaseLog.txt'; // needs a version and must return ===FILE: blocks
 // Preset file names are compared ignoring case and punctuation (UpdateReadme.txt == UpdateReadMe.txt,
 // Change_ReleaseLog.txt == Change&ReleaseLog.txt), so a renamed file is still recognised.
@@ -172,9 +186,9 @@ const CHECK_README_PRESET = 'CheckReadMe.txt'; // gets the README + the whole pr
 const README_PATH_KEY = 'devAssist.readmePath'; // per workspace; relative to the repo root (or absolute)
 const README_DEFAULT_PATH = 'README.md';
 const README_TEMPERATURE = 0.2; // keep README rewrites close to the original
-const README_DIFF_MAX = 120 * 1024; // diff bytes sent for README updates
-const PROJECT_MAX_FILE = 100 * 1024; // skip single files bigger than this
-const PROJECT_MAX_TOTAL = 400 * 1024; // stop adding file contents beyond this
+const README_DIFF_MAX = 2 * 1024 * 1024; // diff bytes sent for README updates (was 120 KB)
+const PROJECT_MAX_FILE = 512 * 1024; // skip single files bigger than this (was 100 KB)
+const PROJECT_MAX_TOTAL = 2 * 1024 * 1024; // stop adding file contents beyond this (was 400 KB)
 const PROJECT_SKIP_PATH = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|README\.md|LICENSE[^/]*)$|\.lock$|(^|\/)(node_modules|output)\//i;
 const PROJECT_SKIP_EXT = /\.(png|jpe?g|gif|webp|bmp|ico|icns|svg|woff2?|ttf|otf|eot|zip|gz|tgz|7z|rar|vsix|pdf|mp[34]|mov|wav|ogg|exe|dll|so|dylib|class|jar|min\.js|map)$/i;
 const LARGE_DIFF = 500 * 1024; // ask before sending requests bigger than this
@@ -728,11 +742,13 @@ async function runPreset(context, presetsDir, preset, selection) {
   const isUpdateReadme = isPreset(preset.id, README_PRESET);
   const isCheckReadme = isPreset(preset.id, CHECK_README_PRESET);
   const attachment = presetAttachment(context, preset); // allowed choices and the default come from the preset's JSON
+  const useDiff = attachment === 'diff' || attachment === ATTACH_BOTH;
+  const useProject = attachment === 'project' || attachment === ATTACH_BOTH;
   const isRelease = isPreset(preset.id, RELEASE_PRESET);
 
   let ctx = null;
   let root = await findRepoRoot(workspaceDir());
-  if (attachment === 'diff') {
+  if (useDiff) {
     if (!root) return vscode.window.showWarningMessage(`DevAssist: "${preset.title}" attaches a git diff, but this folder is not a git repository.`);
     selection = selection || UNCOMMITTED;
     const commits = await listCommits(root);
@@ -765,7 +781,8 @@ async function runPreset(context, presetsDir, preset, selection) {
         return vscode.window.showWarningMessage(`DevAssist: no README was found at "${target.rel}". Run the CreateReadMe preset first, or change the README location in Settings.`);
       }
     }
-  } else if (attachment === 'project') {
+  }
+  if (useProject) {
     if (!root) return vscode.window.showWarningMessage(`DevAssist: "${preset.title}" attaches the project's git-tracked files, but this folder is not a git repository.`);
     const readmeTarget = resolveReadme(context, root);
     let proj;
@@ -775,7 +792,8 @@ async function runPreset(context, presetsDir, preset, selection) {
       return vscode.window.showErrorMessage(`DevAssist: could not read the project files — ${err.message}`);
     }
     if (!proj.count) return vscode.window.showWarningMessage('DevAssist: no readable tracked files were found to send.');
-    ctx = { project: proj.text, version: await versionFor(root, UNCOMMITTED, []), repo: await githubRepo(root) };
+    ctx = ctx || { version: await versionFor(root, UNCOMMITTED, []), repo: await githubRepo(root) };
+    ctx.project = proj.text;
     if (isCheckReadme || isUpdateReadme) {
       try {
         ctx.readme = fs.readFileSync(readmeTarget.abs, 'utf8');
@@ -1193,7 +1211,7 @@ class SidebarProvider {
           break;
         }
         case 'setAttachment': {
-          if (!ATTACHMENT_TYPES.includes(msg.value)) return;
+          if (!ATTACHMENT_CHOICES.includes(msg.value)) return;
           const map = { ...getAttachments(this.context), [msg.id]: msg.value };
           await this.context.globalState.update(ATTACHMENTS_KEY, map);
           break;

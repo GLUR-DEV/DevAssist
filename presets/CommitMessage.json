@@ -3,6 +3,6 @@
     "diff"
   ],
   "defaultAttachment": "diff",
-  "provider": "Google Gemini",
+  "provider": "gemini",
   "model": "gemini-3.5-flash-lite"
 }

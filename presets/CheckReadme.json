@@ -1,8 +1,9 @@
 {
   "attachments": [
+    "diff",
     "project"
   ],
   "defaultAttachment": "project",
-  "provider": "",
-  "model": ""
+  "provider": "openrouter",
+  "model": "nvidia/nemotron-3.5-super-vl:free"
 }

@@ -4,6 +4,6 @@
     "project"
   ],
   "defaultAttachment": "project",
-  "provider": "OpenRouter",
+  "provider": "openrouter",
   "model": "nvidia/nemotron-3.5-super-vl:free"
 }
