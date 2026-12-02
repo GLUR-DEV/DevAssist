@@ -151,6 +151,13 @@ function getHtml(cspSource) {
       </select>
       <span class="hint">Used for the title of the GitHub release. Applies when Auto releaselog is on.</span>
     </label>
+    <label id="readmePathRow">README location
+      <div class="row">
+        <input id="readmePath" type="text" spellcheck="false" placeholder="README.md" style="flex:1;min-width:0" />
+        <button id="browseReadme" class="secondary" type="button">Browse…</button>
+      </div>
+      <span class="hint">The README that UpdateReadMe, CheckReadMe and CreateReadMe use. Relative to the repository root; saved for this project. Default README.md.</span>
+    </label>
     <div class="row">
       <button id="saveSettings" class="primary">Save</button>
       <button id="cancelSettings" class="secondary">Cancel</button>
@@ -307,7 +314,7 @@ function getHtml(cspSource) {
       att.className = 'attach';
       att.title = 'What to send with this prompt';
       var key = function (id) { return String(id || '').toLowerCase().replace(/[^a-z0-9.]/g, ''); };
-      var fixedProject = key(p.id) === 'createreadme.txt';
+      var fixedProject = key(p.id) === 'createreadme.txt' || key(p.id) === 'checkreadme.txt';
       var fixedDiff = key(p.id) === 'updatereadme.txt';
       (fixedProject ? [['project', 'Project files']] : fixedDiff ? [['diff', 'Git diff']] : [['none', 'None'], ['diff', 'Git diff'], ['project', 'Project files']]).forEach(function (o) {
         var opt = document.createElement('option');
@@ -378,9 +385,11 @@ function getHtml(cspSource) {
       baseUrl: $('baseUrl').value,
       autoTag: $('autoTag').checked,
       autoRelease: $('autoRelease').checked,
-      releaseTitle: $('releaseTitle').value
+      releaseTitle: $('releaseTitle').value,
+      readmePath: $('readmePath').value
     });
   });
+  $('browseReadme').addEventListener('click', function (ev) { ev.preventDefault(); vscode.postMessage({ type: 'browseReadme' }); });
   $('cancelSettings').addEventListener('click', function () { showSettings(false); });
 
   window.addEventListener('message', function (e) {
@@ -410,6 +419,7 @@ function getHtml(cspSource) {
       });
       sel.value = st.current;
       $('baseUrl').value = msg.baseUrl || '';
+      $('readmePath').value = msg.readmePath || 'README.md';
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
       $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';
@@ -418,6 +428,7 @@ function getHtml(cspSource) {
       showSettings(true);
       $('apiKey').focus();
     }
+    if (msg.type === 'readmePicked') { $('readmePath').value = msg.value || ''; }
     if (msg.type === 'settingsSaved') {
       showSettings(false);
       setStatus('Settings saved ✓', 'ok');
