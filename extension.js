@@ -9,6 +9,7 @@ const {
 } = require('./git');
 const { PROVIDERS, getProvider, generate } = require('./providers');
 const { createRelease } = require('./github');
+const { resolveTarget: resolveAzureTarget, uploadBlob, validContainerName } = require('./azure');
 
 /* ------------------------------- Logging ------------------------------- */
 // "DevAssist" output channel (View > Output). Records why the automation ran or was skipped.
@@ -47,13 +48,19 @@ class Store {
     return path.join(this.dir, `${id}.txt`);
   }
 
+  // <id>.json sits next to <id>.txt and holds the prompt's provider, model and attachments.
+  jsonPath(id) {
+    return path.join(this.dir, `${id}.json`);
+  }
+
   list() {
     return this._readIndex().sort((a, b) => b.createdAt - a.createdAt);
   }
 
-  add(title, content, source) {
+  add(title, content, source, config) {
     const id = crypto.randomUUID();
     fs.writeFileSync(this.filePath(id), content, 'utf8');
+    if (config) fs.writeFileSync(this.jsonPath(id), JSON.stringify(promptConfigJson(config), null, 2) + '\n', 'utf8');
     const items = this._readIndex();
     items.push({ id, title, source, createdAt: Date.now(), size: Buffer.byteLength(content) });
     this._writeIndex(items);
@@ -70,10 +77,12 @@ class Store {
 
   remove(id) {
     this._writeIndex(this._readIndex().filter((i) => i.id !== id));
-    try {
-      fs.unlinkSync(this.filePath(id));
-    } catch {
-      /* already gone */
+    for (const file of [this.filePath(id), this.jsonPath(id)]) {
+      try {
+        fs.unlinkSync(file);
+      } catch {
+        /* already gone */
+      }
     }
   }
 
@@ -192,6 +201,71 @@ const PROJECT_MAX_TOTAL = 2 * 1024 * 1024; // stop adding file contents beyond t
 const PROJECT_SKIP_PATH = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|README\.md|LICENSE[^/]*)$|\.lock$|(^|\/)(node_modules|output)\//i;
 const PROJECT_SKIP_EXT = /\.(png|jpe?g|gif|webp|bmp|ico|icns|svg|woff2?|ttf|otf|eot|zip|gz|tgz|7z|rar|vsix|pdf|mp[34]|mov|wav|ogg|exe|dll|so|dylib|class|jar|min\.js|map)$/i;
 const LARGE_DIFF = 500 * 1024; // ask before sending requests bigger than this
+
+// Azure upload of the generated changelog / release notes.
+const AZURE_SEND_KEY = 'devAssist.azure.send'; // 'off' | 'changelog' | 'release' | 'both'
+const AZURE_SENDS = ['off', 'changelog', 'release', 'both'];
+const AZURE_AUTH_KEY = 'devAssist.azure.auth'; // 'connectionString' | 'entra'
+const AZURE_AUTHS = ['connectionString', 'entra'];
+const AZURE_CONTAINER_KEY = 'devAssist.azure.container';
+const AZURE_URL_KEY = 'devAssist.azure.accountUrl'; // Entra ID only: https://<account>.blob.core.windows.net
+const AZURE_OVERWRITE_KEY = 'devAssist.azure.overwrite';
+const AZURE_CONNECTION_SECRET = 'devAssist.azure.connectionString'; // kept in VS Code secrets, like the API keys
+const AZURE_SCOPE = 'https://storage.azure.com/.default';
+
+function getAzureSettings(context) {
+  const g = context.globalState;
+  const send = g.get(AZURE_SEND_KEY, 'off');
+  const auth = g.get(AZURE_AUTH_KEY, 'connectionString');
+  return {
+    send: AZURE_SENDS.includes(send) ? send : 'off',
+    auth: AZURE_AUTHS.includes(auth) ? auth : 'connectionString',
+    container: String(g.get(AZURE_CONTAINER_KEY, '') || ''),
+    accountUrl: String(g.get(AZURE_URL_KEY, '') || ''),
+    overwrite: !!g.get(AZURE_OVERWRITE_KEY, false)
+  };
+}
+
+// Prompts saved from the sidebar or the Command Palette need a provider, a model and an attachment choice.
+const ATTACH_LABELS = { none: 'None', diff: 'Git diff', project: 'Project files', [ATTACH_BOTH]: 'Git diff + project files' };
+
+// What the sidebar sends -> { provider, model, attachment }, or null when anything is missing or invalid.
+function readPromptConfig(msg) {
+  const provider = String((msg && msg.provider) || '');
+  const model = String((msg && msg.model) || '').trim().slice(0, 200);
+  const attachment = String((msg && msg.attachment) || '');
+  if (!PROVIDERS.some((p) => p.id === provider) || !model || !ATTACHMENT_CHOICES.includes(attachment)) return null;
+  return { provider, model, attachment };
+}
+
+// The JSON saved next to a prompt's .txt: the same shape as presets/*.json.
+function promptConfigJson(cfg) {
+  const attachments = cfg.attachment === ATTACH_BOTH ? ['diff', 'project'] : [cfg.attachment];
+  return { attachments, defaultAttachment: cfg.attachment, provider: cfg.provider, model: cfg.model };
+}
+
+// Command Palette flow for the same three required choices. Returns null when cancelled.
+async function askPromptConfig() {
+  const prov = await vscode.window.showQuickPick(
+    PROVIDERS.map((p) => ({ label: p.label, description: p.defaultModel, id: p.id })),
+    { title: 'DevAssist: provider for this prompt (1/3)', placeHolder: 'Select the AI provider (required)', ignoreFocusOut: true }
+  );
+  if (!prov) return null;
+  const model = await vscode.window.showInputBox({
+    title: 'DevAssist: model for this prompt (2/3)',
+    prompt: 'Model for this prompt (required)',
+    placeHolder: getProvider(prov.id).defaultModel || 'model name',
+    ignoreFocusOut: true,
+    validateInput: (v) => (v.trim() ? undefined : 'A model is required.')
+  });
+  if (model === undefined) return null;
+  const att = await vscode.window.showQuickPick(
+    ATTACHMENT_CHOICES.map((a) => ({ label: ATTACH_LABELS[a], id: a })),
+    { title: 'DevAssist: attachments for this prompt (3/3)', placeHolder: 'Select what to send with this prompt (required)', ignoreFocusOut: true }
+  );
+  if (!att) return null;
+  return { provider: prov.id, model: model.trim(), attachment: att.id };
+}
 
 // Moves the pre-0.6 single API key / model over to the Gemini provider (runs once).
 async function migrateSettings(context) {
@@ -904,6 +978,69 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
   vscode.window.showInformationMessage(
     `DevAssist: saved ${names.join(', ')} to output/${safe ? safe + '/' : ''}`
   );
+  await uploadOutputs(context, written);
+}
+
+// Microsoft Entra ID access token for Azure Storage, from VS Code's built-in Microsoft sign-in.
+async function azureToken() {
+  const session = await vscode.authentication.getSession('microsoft', [AZURE_SCOPE], { createIfNone: true });
+  return session.accessToken;
+}
+
+// Sends the generated CHANGELOG-vX-Y-Z.md and/or RELEASE_NOTES-vX-Y-Z.md to the Azure container chosen in
+// Settings. Blobs keep the exact file names. A failed upload shows a warning and is retried once.
+async function uploadOutputs(context, filePaths) {
+  const az = getAzureSettings(context);
+  if (az.send === 'off') return;
+  const wantChangelog = az.send === 'changelog' || az.send === 'both';
+  const wantRelease = az.send === 'release' || az.send === 'both';
+  const files = filePaths.filter((p) => {
+    const n = path.basename(p);
+    return (wantChangelog && /^CHANGELOG(?:-|\.)/i.test(n)) || (wantRelease && /^RELEASE_NOTES(?:-|\.)/i.test(n));
+  });
+  if (!files.length) return;
+
+  let target;
+  try {
+    if (!validContainerName(az.container)) throw new Error('Set a valid Azure container name in Settings.');
+    const connectionString = az.auth === 'entra' ? '' : (await context.secrets.get(AZURE_CONNECTION_SECRET)) || '';
+    target = resolveAzureTarget({ auth: az.auth, connectionString, accountUrl: az.accountUrl, getToken: azureToken });
+  } catch (err) {
+    log(`Azure upload skipped: ${err.message}`);
+    const pick = await vscode.window.showWarningMessage(`DevAssist: not sent to Azure — ${err.message}`, 'Open Settings');
+    if (pick) vscode.commands.executeCommand('devAssist.openSettings');
+    return;
+  }
+
+  const sent = [];
+  const existing = [];
+  const failed = [];
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: `DevAssist: sending ${files.length} file(s) to Azure container "${az.container}"…` },
+    async () => {
+      for (const p of files) {
+        const name = path.basename(p);
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const content = fs.readFileSync(p, 'utf8');
+            const result = await uploadBlob({ target, container: az.container, name, content, overwrite: az.overwrite });
+            (result === 'exists' ? existing : sent).push(name);
+            log(`Azure: ${name} -> ${az.container}: ${result}.`);
+            break;
+          } catch (err) {
+            log(`Azure: ${name} failed (attempt ${attempt} of 2): ${err.message}`);
+            if (attempt === 1) vscode.window.showWarningMessage(`DevAssist: sending ${name} to Azure failed (${err.message}). Retrying once…`);
+            else failed.push(`${name} (${err.message})`);
+          }
+        }
+      }
+    }
+  );
+  if (sent.length) vscode.window.showInformationMessage(`DevAssist: sent ${sent.join(', ')} to Azure container "${az.container}".`);
+  if (existing.length) {
+    vscode.window.showWarningMessage(`DevAssist: not sent, already in the container and overwrite is off: ${existing.join(', ')}.`);
+  }
+  if (failed.length) vscode.window.showWarningMessage(`DevAssist: could not send to Azure after retrying: ${failed.join('; ')}`);
 }
 
 /* ------------------------ Autotag / auto release ----------------------- */
@@ -1095,7 +1232,7 @@ async function confirmAndDelete(store, item) {
   return true;
 }
 
-async function addFromFiles(store) {
+async function addFromFiles(store, config) {
   const uris = await vscode.window.showOpenDialog({
     canSelectMany: true,
     openLabel: 'Add to DevAssist',
@@ -1106,7 +1243,7 @@ async function addFromFiles(store) {
   for (const uri of uris) {
     try {
       const content = fs.readFileSync(uri.fsPath, 'utf8');
-      store.add(path.basename(uri.fsPath), content, 'file');
+      store.add(path.basename(uri.fsPath), content, 'file', config);
       count++;
     } catch (err) {
       vscode.window.showErrorMessage(`Could not read ${uri.fsPath}: ${err.message}`);
@@ -1122,13 +1259,15 @@ async function addFromClipboard(store) {
     vscode.window.showWarningMessage('DevAssist: the clipboard is empty.');
     return false;
   }
+  const config = await askPromptConfig();
+  if (!config) return false; // cancelled
   const title = await vscode.window.showInputBox({
     prompt: 'Title for this saved text (required)',
     value: titleFromText(text),
     validateInput: (v) => (v.trim() ? undefined : 'A title is required.')
   });
   if (title === undefined) return false; // cancelled
-  store.add(title.trim(), text, 'paste');
+  store.add(title.trim(), text, 'paste', config);
   vscode.window.showInformationMessage('DevAssist: saved clipboard text.');
   return true;
 }
@@ -1213,7 +1352,8 @@ class SidebarProvider {
       models: g.get(MODELS_KEY, {}),
       baseUrl: g.get(CUSTOM_URL_KEY, ''),
       readmePath: getReadmePath(this.context),
-      ...getAutomation(this.context)
+      ...getAutomation(this.context),
+      azure: { ...getAzureSettings(this.context), connectionString: (await this.context.secrets.get(AZURE_CONNECTION_SECRET)) || '' }
     });
   }
 
@@ -1259,15 +1399,26 @@ class SidebarProvider {
             vscode.window.showWarningMessage('DevAssist: a title is required.');
             return;
           }
-          this.store.add(title, text, 'paste');
+          const config = readPromptConfig(msg);
+          if (!config) {
+            vscode.window.showWarningMessage('DevAssist: choose a provider, a model and attachments before saving.');
+            return;
+          }
+          this.store.add(title, text, 'paste', config);
           this.view.webview.postMessage({ type: 'saved' });
           this.refresh();
           break;
         }
-        case 'upload':
-          await addFromFiles(this.store);
+        case 'upload': {
+          const config = readPromptConfig(msg);
+          if (!config) {
+            vscode.window.showWarningMessage('DevAssist: choose a provider, a model and attachments before uploading.');
+            return;
+          }
+          await addFromFiles(this.store, config);
           this.refresh();
           break;
+        }
         case 'search':
           this.lastQuery = String(msg.query || '');
           this.refresh();
@@ -1318,9 +1469,18 @@ class SidebarProvider {
           await g.update(AUTOTAG_KEY, !!msg.autoTag);
           await g.update(AUTORELEASE_KEY, !!msg.autoTag && !!msg.autoRelease);
           await g.update(RELEASE_TITLE_KEY, RELEASE_TITLES.includes(msg.releaseTitle) ? msg.releaseTitle : 'version');
+          const az = msg.azure || {};
+          await g.update(AZURE_SEND_KEY, AZURE_SENDS.includes(az.send) ? az.send : 'off');
+          await g.update(AZURE_AUTH_KEY, AZURE_AUTHS.includes(az.auth) ? az.auth : 'connectionString');
+          await g.update(AZURE_CONTAINER_KEY, String(az.container || '').trim());
+          await g.update(AZURE_URL_KEY, String(az.accountUrl || '').trim());
+          await g.update(AZURE_OVERWRITE_KEY, !!az.overwrite);
+          const conn = String(az.connectionString || '').trim();
+          if (conn) await this.context.secrets.store(AZURE_CONNECTION_SECRET, conn);
+          else await this.context.secrets.delete(AZURE_CONNECTION_SECRET);
           const base = await findRepoRoot(workspaceDir()) || workspaceDir();
           await this.context.workspaceState.update(README_PATH_KEY, normalizeReadmePath(msg.readmePath, base));
-          log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, release title: ${msg.releaseTitle}.`);
+          log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, release title: ${msg.releaseTitle}, Azure upload: ${AZURE_SENDS.includes((msg.azure || {}).send) ? msg.azure.send : 'off'}.`);
           this.onSettingsSaved();
           this.view.webview.postMessage({ type: 'settingsSaved' });
           break;
@@ -1387,7 +1547,9 @@ function activate(context) {
     vscode.workspace.onDidRenameFiles(() => sidebar.scheduleGitRefresh()),
 
     vscode.commands.registerCommand('devAssist.addFromFile', async () => {
-      await addFromFiles(store);
+      const config = await askPromptConfig(); // provider, model and attachments come first
+      if (!config) return;
+      await addFromFiles(store, config);
       sidebar.refresh();
     }),
 

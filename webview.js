@@ -122,6 +122,14 @@ function getHtml(cspSource) {
   .settings label.check .hint { display: block; margin: 2px 0 0 22px; }
   .settings label.check.disabled { opacity: 0.55; }
   .hint { font-size: 0.8em; color: var(--vscode-descriptionForeground); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button:disabled:hover { background: var(--vscode-button-background); }
+  button.secondary:disabled:hover { background: var(--vscode-button-secondaryBackground); }
+  .promptcfg { display: flex; flex-direction: column; gap: 4px; }
+  .promptcfg .row { gap: 4px; }
+  .promptcfg select { flex: 1; min-width: 0; }
+  .promptcfg input { flex: 1; min-width: 0; }
+  .settings h3 { margin: 10px 0 0; font-size: 1em; }
   .empty { padding: 16px 0; text-align: center; color: var(--vscode-descriptionForeground); }
 </style>
 </head>
@@ -161,6 +169,40 @@ function getHtml(cspSource) {
       </div>
       <span class="hint">The README that UpdateReadMe, CheckReadMe and CreateReadMe use. Relative to the repository root; saved for this project. Default README.md.</span>
     </label>
+    <h3>Azure upload</h3>
+    <label>Send generated logs to Azure
+      <select id="azureSend">
+        <option value="off">Don't send</option>
+        <option value="changelog">Changelogs</option>
+        <option value="release">Release logs</option>
+        <option value="both">Both</option>
+      </select>
+      <span class="hint">After Change&amp;ReleaseLog saves its files to output/, upload them to an Azure Blob Storage container. Blobs keep the file names (CHANGELOG-vX-Y-Z.md, RELEASE_NOTES-vX-Y-Z.md).</span>
+    </label>
+    <div id="azureFields" class="settings">
+      <label>Authentication
+        <select id="azureAuth">
+          <option value="connectionString">Connection string</option>
+          <option value="entra">Microsoft Entra ID (sign in)</option>
+        </select>
+      </label>
+      <label id="azureConnRow">Connection string
+        <input id="azureConn" type="password" autocomplete="off" spellcheck="false" placeholder="DefaultEndpointsProtocol=https;AccountName=...;AccountKey=..." />
+        <span class="hint">Stored in VS Code secrets. An account key or a SAS connection string both work.</span>
+      </label>
+      <label id="azureUrlRow">Storage account URL
+        <input id="azureUrl" type="text" spellcheck="false" placeholder="https://myaccount.blob.core.windows.net" />
+        <span class="hint">You sign in with Microsoft when the first upload runs. The account needs the Storage Blob Data Contributor role.</span>
+      </label>
+      <label>Container name
+        <input id="azureContainer" type="text" spellcheck="false" placeholder="releases" />
+        <span class="hint">3-63 characters: lower-case letters, digits and hyphens. The container must already exist.</span>
+      </label>
+      <label class="check"><input id="azureOverwrite" type="checkbox" /> Overwrite existing files
+        <span class="hint">When off, a file that already exists in the container is skipped.</span>
+      </label>
+    </div>
+    <div id="settingsError" class="status err"></div>
     <div class="row">
       <button id="saveSettings" class="primary">Save</button>
       <button id="cancelSettings" class="secondary">Cancel</button>
@@ -171,9 +213,23 @@ function getHtml(cspSource) {
   <div class="composer">
     <input id="title" type="text" placeholder="Title (required)" />
     <textarea id="content" placeholder="Paste raw text here…"></textarea>
+    <div class="promptcfg">
+      <div class="row">
+        <select id="pProvider" title="AI provider for this prompt (required)"><option value="">Provider…</option></select>
+        <input id="pModel" type="text" spellcheck="false" autocomplete="off" placeholder="Model (required)" title="Model for this prompt (required)" />
+      </div>
+      <select id="pAttach" title="What to send with this prompt (required)">
+        <option value="">Attachments…</option>
+        <option value="none">None</option>
+        <option value="diff">Git diff</option>
+        <option value="project">Project files</option>
+        <option value="diff+project">Git diff + project files</option>
+      </select>
+      <span class="hint">Provider, model and attachments are required. They are saved with the prompt as a JSON file, for pasted text and .txt uploads alike.</span>
+    </div>
     <div class="row">
-      <button id="save" class="primary">Save</button>
-      <button id="upload" class="secondary">Upload .txt</button>
+      <button id="save" class="primary" disabled>Save</button>
+      <button id="upload" class="secondary" disabled>Upload .txt</button>
     </div>
     <div id="status" class="status"></div>
   </div>
@@ -218,19 +274,64 @@ function getHtml(cspSource) {
   titleEl.addEventListener('input', function () { titleEl.classList.remove('invalid'); });
   $('refreshGit').addEventListener('click', function () { vscode.postMessage({ type: 'refreshGit' }); });
 
+  var providerList = [];
   // Version override: optional X.Y.Z (leading v allowed), remembered while the sidebar is reloaded.
   var versionEl = $('versionOverride');
   var VERSION_OK = /^v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.]+)?$/i;
-  versionEl.value = (vscode.getState() || {}).versionOverride || '';
+  var pProviderEl = $('pProvider'), pModelEl = $('pModel'), pAttachEl = $('pAttach');
+  var saved = vscode.getState() || {};
+  var pProviderWanted = saved.pProvider || '';
+  versionEl.value = saved.versionOverride || '';
+  pModelEl.value = saved.pModel || '';
+  pAttachEl.value = saved.pAttach || '';
+  function saveState() {
+    vscode.setState({ versionOverride: versionEl.value, pProvider: pProviderEl.value || pProviderWanted, pModel: pModelEl.value, pAttach: pAttachEl.value });
+  }
   versionEl.addEventListener('input', function () {
     versionEl.classList.remove('invalid');
-    vscode.setState({ versionOverride: versionEl.value });
+    saveState();
   });
+
+  // Save and Upload .txt stay disabled until provider, model and attachments are all filled in.
+  function promptCfg() {
+    return { provider: pProviderEl.value, model: pModelEl.value.trim(), attachment: pAttachEl.value };
+  }
+  function syncPromptButtons() {
+    var c = promptCfg();
+    var ok = !!(c.provider && c.model && c.attachment);
+    $('save').disabled = !ok;
+    $('upload').disabled = !ok;
+  }
+  function renderProviderPick() {
+    var keep = pProviderEl.value || pProviderWanted;
+    pProviderEl.textContent = '';
+    var first = document.createElement('option');
+    first.value = '';
+    first.textContent = 'Provider…';
+    pProviderEl.appendChild(first);
+    providerList.forEach(function (pr) {
+      var o = document.createElement('option');
+      o.value = pr.id;
+      o.textContent = pr.label;
+      pProviderEl.appendChild(o);
+    });
+    var exists = providerList.some(function (pr) { return pr.id === keep; });
+    pProviderEl.value = exists ? keep : '';
+    modelPlaceholder();
+    syncPromptButtons();
+  }
+  function modelPlaceholder() {
+    var pr = providerList.filter(function (x) { return x.id === pProviderEl.value; })[0];
+    pModelEl.placeholder = pr && pr.defaultModel ? 'Model, e.g. ' + pr.defaultModel : 'Model (required)';
+  }
+  [pProviderEl, pAttachEl].forEach(function (el) {
+    el.addEventListener('change', function () { pProviderWanted = pProviderEl.value; modelPlaceholder(); saveState(); syncPromptButtons(); });
+  });
+  pModelEl.addEventListener('input', function () { saveState(); syncPromptButtons(); });
 
   var attachments = {};
   var presetModels = {};
   var presetDefaults = {};
-  var providerList = [];
 
   function renderCommits(git) {
     var sel = $('commit');
@@ -260,9 +361,15 @@ function getHtml(cspSource) {
       return;
     }
     if (!contentEl.value.trim()) { setStatus('Enter some text first.', 'err'); return; }
-    vscode.postMessage({ type: 'save', title: titleEl.value, content: contentEl.value });
+    var c = promptCfg();
+    if (!c.provider || !c.model || !c.attachment) { setStatus('Choose a provider, a model and attachments first.', 'err'); return; }
+    vscode.postMessage({ type: 'save', title: titleEl.value, content: contentEl.value, provider: c.provider, model: c.model, attachment: c.attachment });
   });
-  $('upload').addEventListener('click', function () { vscode.postMessage({ type: 'upload' }); });
+  $('upload').addEventListener('click', function () {
+    var c = promptCfg();
+    if (!c.provider || !c.model || !c.attachment) { setStatus('Choose a provider, a model and attachments first.', 'err'); return; }
+    vscode.postMessage({ type: 'upload', provider: c.provider, model: c.model, attachment: c.attachment });
+  });
 
   var searchTimer;
   searchEl.addEventListener('input', function () {
@@ -443,10 +550,38 @@ function getHtml(cspSource) {
     st.current = $('provider').value;
     loadFields();
   });
+  function syncAzure() {
+    var send = $('azureSend').value;
+    $('azureFields').hidden = send === 'off';
+    var entra = $('azureAuth').value === 'entra';
+    $('azureConnRow').hidden = entra;
+    $('azureUrlRow').hidden = !entra;
+  }
+  $('azureSend').addEventListener('change', syncAzure);
+  $('azureAuth').addEventListener('change', syncAzure);
+  var AZURE_CONTAINER_OK = /^[a-z0-9](?:[a-z0-9]|-(?!-)){1,61}[a-z0-9]$/;
+  // Returns an error text, or '' when the Azure part of the form is fine. Marks the bad field.
+  function azureProblem() {
+    ['azureConn', 'azureUrl', 'azureContainer'].forEach(function (id) { $(id).classList.remove('invalid'); });
+    if ($('azureSend').value === 'off') return '';
+    var bad = function (id, text) { $(id).classList.add('invalid'); $(id).focus(); return text; };
+    if ($('azureAuth').value === 'entra') {
+      if (!/^https:\\/\\/\\S+$/i.test($('azureUrl').value.trim())) return bad('azureUrl', 'Enter the storage account URL, starting with https://');
+    } else if (!$('azureConn').value.trim()) {
+      return bad('azureConn', 'Enter the Azure connection string.');
+    }
+    if (!AZURE_CONTAINER_OK.test($('azureContainer').value.trim())) {
+      return bad('azureContainer', 'Container names are 3-63 characters: lower-case letters, digits and single hyphens.');
+    }
+    return '';
+  }
   $('autoTag').addEventListener('change', syncAutoRelease);
   $('autoRelease').addEventListener('change', syncReleaseTitle);
 
   $('saveSettings').addEventListener('click', function () {
+    var problem = azureProblem();
+    $('settingsError').textContent = problem;
+    if (problem) return;
     stashFields();
     vscode.postMessage({
       type: 'saveSettings',
@@ -457,7 +592,15 @@ function getHtml(cspSource) {
       autoTag: $('autoTag').checked,
       autoRelease: $('autoRelease').checked,
       releaseTitle: $('releaseTitle').value,
-      readmePath: $('readmePath').value
+      readmePath: $('readmePath').value,
+      azure: {
+        send: $('azureSend').value,
+        auth: $('azureAuth').value,
+        connectionString: $('azureConn').value,
+        accountUrl: $('azureUrl').value,
+        container: $('azureContainer').value,
+        overwrite: $('azureOverwrite').checked
+      }
     });
   });
   $('browseReadme').addEventListener('click', function (ev) { ev.preventDefault(); vscode.postMessage({ type: 'browseReadme' }); });
@@ -470,6 +613,7 @@ function getHtml(cspSource) {
       presetModels = msg.presetModels || {};
       presetDefaults = msg.presetDefaults || {};
       providerList = msg.providers || [];
+      renderProviderPick();
       render(msg.items);
       renderPresets(msg.presets || []);
       if (msg.git) {
@@ -497,6 +641,16 @@ function getHtml(cspSource) {
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
       $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';
+      var az = msg.azure || {};
+      $('azureSend').value = az.send || 'off';
+      $('azureAuth').value = az.auth || 'connectionString';
+      $('azureConn').value = az.connectionString || '';
+      $('azureUrl').value = az.accountUrl || '';
+      $('azureContainer').value = az.container || '';
+      $('azureOverwrite').checked = !!az.overwrite;
+      $('settingsError').textContent = '';
+      ['azureConn', 'azureUrl', 'azureContainer'].forEach(function (id) { $(id).classList.remove('invalid'); });
+      syncAzure();
       syncAutoRelease();
       loadFields();
       showSettings(true);

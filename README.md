@@ -20,7 +20,7 @@ Build the extension with `npm run package`, which runs `vsce package`. This prod
 Open the **DevAssist** sidebar from the activity bar to begin.
 
 **Save text**
-Paste text into the content box, enter a title, and click **Save**. Or click **Upload .txt** to add a text file. The same actions run from the Command Palette as `devAssist.addFromClipboard` and `devAssist.addFromFile`.
+Choose a provider, a model, and attachments, paste text into the content box, enter a title, and click **Save**. Or click **Upload .txt** to add a text file. The same actions run from the Command Palette as `devAssist.addFromClipboard` and `devAssist.addFromFile`.
 
 **Work with saved items**
 The sidebar list shows every saved item with its title, size, and source. Click **Open** to view an item, type in the search box to filter titles and contents, or click **Delete** to remove an item. The Command Palette also offers `devAssist.list`, `devAssist.search`, and `devAssist.delete`.
@@ -54,6 +54,12 @@ Settings are stored by the extension and changed in the sidebar Settings form.
 - `devAssist.attachments`: attachment choice per preset, `none`, `diff`, `project`, or `diff+project`.
 - `devAssist.presetModels`: provider and model override per preset.
 - `devAssist.readmePath`: README location per workspace. Default `README.md`.
+- `devAssist.azure.send`: send generated changelog and release logs to Azure Blob Storage. `off`, `changelog`, `release`, or `both`. Default `off`.
+- `devAssist.azure.auth`: `connectionString` or `entra` (Microsoft Entra ID sign in). Default `connectionString`.
+- `devAssist.azure.container`: Azure container name. Default empty.
+- `devAssist.azure.accountUrl`: storage account URL for Entra ID auth. Default empty.
+- `devAssist.azure.overwrite`: overwrite existing blobs. Default `false`.
+- Azure connection string: stored in VS Code secrets as `devAssist.azure.connectionString`.
 
 ## Presets
 
@@ -76,6 +82,7 @@ Open the folder in VS Code and press F5, or use the **Run Extension** configurat
 - `providers.js` — AI provider clients (Gemini and OpenAI-compatible).
 - `gemini.js` — Gemini REST API caller.
 - `git.js` — git helpers: repo root, commits, diffs, tags, push state.
+- `azure.js` — Azure Blob Storage upload for generated changelog and release logs.
 - `github.js` — GitHub release creation.
 - `package.json` — manifest, commands, views, and scripts.
 - `.vscode/launch.json` — Run Extension debug configuration.
