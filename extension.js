@@ -100,20 +100,49 @@ class Store {
 
 /* ------------------------------ Presets -------------------------------- */
 // Read-only prompts shipped with the extension in <extension>/presets/*.txt.
-// The file name (without .txt) is used as the title.
-function listPresets(presetsDir) {
-  let files = [];
+// The file name (without .txt) is used as the title. Each preset may have a JSON file with the same
+// name (CreateReadMe.txt -> CreateReadMe.json; case and punctuation are ignored) that defines its parameters:
+//   {
+//     "attachments": ["diff", "project"],  // attachment choices offered, in order: "none", "diff", "project"
+//     "defaultAttachment": "diff",         // used until the person picks another (must be one of the above)
+//     "provider": "",                      // default AI provider for this preset ("" = the one in Settings)
+//     "model": ""                          // default model for this preset ("" = the one set for the provider)
+//   }
+// Without a JSON file every attachment is offered, the default is "none", and Settings decide provider and model.
+function readPresetConfig(presetsDir, files, txtName) {
+  const cfg = { attachments: ['none', 'diff', 'project'], defaultAttachment: 'none', provider: '', model: '' };
+  const want = presetKey(path.basename(txtName, path.extname(txtName)) + '.json');
+  const jf = files.find((f) => presetKey(f) === want);
+  if (!jf) return cfg;
+  let raw;
   try {
-    files = fs.readdirSync(presetsDir).filter((f) => f.toLowerCase().endsWith('.txt'));
+    raw = JSON.parse(fs.readFileSync(path.join(presetsDir, jf), 'utf8'));
+  } catch {
+    return cfg;
+  }
+  if (!raw || typeof raw !== 'object') return cfg;
+  const list = Array.isArray(raw.attachments) ? [...new Set(raw.attachments.filter((a) => ATTACHMENT_TYPES.includes(a)))] : [];
+  if (list.length) cfg.attachments = list;
+  cfg.defaultAttachment = cfg.attachments.includes(raw.defaultAttachment) ? raw.defaultAttachment : cfg.attachments[0];
+  if (typeof raw.provider === 'string' && PROVIDERS.some((p) => p.id === raw.provider)) cfg.provider = raw.provider;
+  if (typeof raw.model === 'string') cfg.model = raw.model.trim();
+  return cfg;
+}
+
+function listPresets(presetsDir) {
+  let all = [];
+  try {
+    all = fs.readdirSync(presetsDir);
   } catch {
     return [];
   }
-  return files
+  return all
+    .filter((f) => f.toLowerCase().endsWith('.txt'))
     .map((f) => {
       const full = path.join(presetsDir, f);
       let size = 0;
       try { size = fs.statSync(full).size; } catch { /* ignore */ }
-      return { id: f, title: path.basename(f, path.extname(f)), size };
+      return { id: f, title: path.basename(f, path.extname(f)), size, config: readPresetConfig(presetsDir, all, f) };
     })
     .sort((a, b) => a.title.localeCompare(b.title));
 }
@@ -129,7 +158,8 @@ const AUTORELEASE_KEY = 'devAssist.autoRelease';
 const RELEASE_TITLE_KEY = 'devAssist.releaseTitle'; // 'version' | 'commit'
 const RELEASE_TITLES = ['version', 'commit'];
 const apiKeySecret = (providerId) => `devAssist.apiKey.${providerId}`;
-const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'diff' | 'none' }
+const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'none' | 'diff' | 'project' }
+const PRESET_MODELS_KEY = 'devAssist.presetModels'; // { [presetId]: { provider, model } } sidebar overrides
 const ATTACHMENT_TYPES = ['none', 'diff', 'project'];
 const RELEASE_PRESET = 'Change&ReleaseLog.txt'; // needs a version and must return ===FILE: blocks
 // Preset file names are compared ignoring case and punctuation (UpdateReadme.txt == UpdateReadMe.txt,
@@ -173,6 +203,30 @@ function getAiSettings(context) {
     model: models[provider.id] || provider.defaultModel,
     baseUrl: context.globalState.get(CUSTOM_URL_KEY, '')
   };
+}
+
+// Provider and model for one preset. Order: the person's choice in the sidebar, then the preset's JSON file,
+// then Settings. A JSON model only applies to the provider the JSON (or Settings) selects.
+function resolvePresetAi(context, preset, override) {
+  const g = context.globalState;
+  const cfg = (preset && preset.config) || {};
+  const ov = override === undefined ? ((g.get(PRESET_MODELS_KEY, {}) || {})[preset && preset.id] || {}) : override;
+  const baseId = cfg.provider || getProvider(g.get(PROVIDER_KEY, 'gemini')).id;
+  const provider = getProvider(ov.provider && PROVIDERS.some((p) => p.id === ov.provider) ? ov.provider : baseId);
+  const models = g.get(MODELS_KEY, {}) || {};
+  return {
+    provider: provider.id,
+    providerLabel: provider.label,
+    model: ov.model || (provider.id === baseId && cfg.model) || models[provider.id] || provider.defaultModel,
+    baseUrl: g.get(CUSTOM_URL_KEY, '')
+  };
+}
+
+// The attachment for a preset: the person's saved choice if the preset allows it, else the preset's default.
+function presetAttachment(context, preset) {
+  const cfg = preset.config;
+  const stored = getAttachments(context)[preset.id];
+  return cfg.attachments.includes(stored) ? stored : cfg.defaultAttachment;
 }
 
 function getAutomation(context) {
@@ -508,6 +562,15 @@ function readmeHints(readme, diff) {
   return out.join('\n\n');
 }
 
+const README_UPDATE_PROJECT_REMINDER = [
+  '## Your task now',
+  'Do NOT output the README. Compare the README with the project files above and output only the edits that are needed, using the EDIT block format from the instructions.',
+  '- Each FIND must be copied exactly, whole lines only, from the README between the BEGIN/END README lines.',
+  '- Fix README lines that the project files contradict (names, paths, commands, settings, defaults, requirements, steps). Add user-facing behavior that the README leaves out, as new bullets or steps in the matching existing section, in the style of its neighbors. Touch nothing else.',
+  '- Every fix must use only facts from the project files. If nothing needs to change, reply with exactly: NO CHANGES',
+  '- Reply with EDIT blocks (or NO CHANGES) only: no code fences, no commentary.'
+].join('\n');
+
 function buildPrompt(presetText, ctx) {
   let body = presetText.trim();
   const wantsFiles = body.includes('===FILE:');
@@ -539,6 +602,7 @@ function buildPrompt(presetText, ctx) {
     tail += '\n\n' + README_UPDATE_REMINDER;
   } else {
     if (ctx.readme) tail += '\n\n=====BEGIN README=====\n' + ctx.readme.replace(/\s+$/, '') + '\n=====END README=====';
+    if (ctx.readme && ctx.project) tail += '\n\n' + README_UPDATE_PROJECT_REMINDER; // UpdateReadMe run on project files
     if (ctx.diff !== undefined) tail += '\n\n## Git diff\n' + ctx.diff;
   }
   return meta.join('\n') + '\n\n' + body + tail;
@@ -650,7 +714,7 @@ async function saveCreatedReadme(target, output) {
 }
 
 async function runPreset(context, presetsDir, preset, selection) {
-  const ai = getAiSettings(context);
+  const ai = resolvePresetAi(context, preset);
   const apiKey = await context.secrets.get(apiKeySecret(ai.provider));
   if (!apiKey || !ai.model) {
     const what = !apiKey ? `an API key for ${ai.providerLabel}` : `a model for ${ai.providerLabel}`;
@@ -661,10 +725,9 @@ async function runPreset(context, presetsDir, preset, selection) {
   const model = ai.model;
   const presetText = fs.readFileSync(path.join(presetsDir, preset.id), 'utf8');
   const isCreateReadme = isPreset(preset.id, CREATE_README_PRESET);
-  const stored = getAttachments(context)[preset.id];
   const isUpdateReadme = isPreset(preset.id, README_PRESET);
   const isCheckReadme = isPreset(preset.id, CHECK_README_PRESET);
-  const attachment = isCreateReadme || isCheckReadme ? 'project' : isUpdateReadme ? 'diff' : stored === 'diff' || stored === 'project' ? stored : 'none';
+  const attachment = presetAttachment(context, preset); // allowed choices and the default come from the preset's JSON
   const isRelease = isPreset(preset.id, RELEASE_PRESET);
 
   let ctx = null;
@@ -713,12 +776,12 @@ async function runPreset(context, presetsDir, preset, selection) {
     }
     if (!proj.count) return vscode.window.showWarningMessage('DevAssist: no readable tracked files were found to send.');
     ctx = { project: proj.text, version: await versionFor(root, UNCOMMITTED, []), repo: await githubRepo(root) };
-    if (isCheckReadme) {
+    if (isCheckReadme || isUpdateReadme) {
       try {
         ctx.readme = fs.readFileSync(readmeTarget.abs, 'utf8');
-        ctx.checkReadme = true;
+        ctx.checkReadme = isCheckReadme;
       } catch {
-        return vscode.window.showWarningMessage(`DevAssist: no README was found at "${readmeTarget.rel}" to check. Run the CreateReadMe preset first, or change the README location in Settings.`);
+        return vscode.window.showWarningMessage(`DevAssist: no README was found at "${readmeTarget.rel}" to use. Run the CreateReadMe preset first, or change the README location in Settings.`);
       }
     }
   }
@@ -744,7 +807,7 @@ async function runPreset(context, presetsDir, preset, selection) {
   if (isCheckReadme) return openUntitled(output, 'markdown'); // report only; the README is not touched
 
   if (isUpdateReadme && ctx && ctx.readme !== undefined) {
-    const hints = readmeHints(ctx.readme, ctx.diff);
+    const hints = readmeHints(ctx.readme, ctx.diff || '');
     const staleCount = (hints.match(/^- README line/gm) || []).length;
     log(`UpdateReadMe: prompt ${(Buffer.byteLength(prompt) / 1024).toFixed(0)} KB, ${staleCount} stale-line hint(s). Reply starts: ${JSON.stringify(output.slice(0, 120))}`);
     if (parseReadmeEdits(output).none && staleCount) {
@@ -761,7 +824,7 @@ async function runPreset(context, presetsDir, preset, selection) {
         log(`UpdateReadMe retry failed: ${err.message}`);
       }
     }
-    return updateReadmeFile(resolveReadme(context, root).abs, ctx.readme, output, prompt, ctx.diff);
+    return updateReadmeFile(resolveReadme(context, root).abs, ctx.readme, output, prompt, ctx.diff || '');
   }
 
   // Replies with ===FILE: blocks are saved to <repo>/output/v<version>/ (or output/ without a version).
@@ -800,8 +863,8 @@ async function runPreset(context, presetsDir, preset, selection) {
 
 /* ------------------------ Autotag / auto release ----------------------- */
 // Watches the repo's refs. When the latest commit equals its upstream (it has been pushed),
-// tags it vX.Y.Z, pushes the tag, then (each optional): publishes a GitHub release from
-// output/vX.Y.Z/RELEASE_NOTES.md and updates README.md.
+// tags it vX.Y.Z, pushes the tag, then (optional) publishes a GitHub release from
+// output/vX.Y.Z/RELEASE_NOTES.md.
 class AutoRelease {
   constructor(context) {
     this.context = context;
@@ -1119,6 +1182,16 @@ class SidebarProvider {
         case 'refreshGit':
           await this.refreshGit();
           break;
+        case 'setPresetModel': {
+          if (!listPresets(this.presetsDir).some((p) => p.id === msg.id)) return;
+          const provider = PROVIDERS.some((p) => p.id === msg.provider) ? msg.provider : '';
+          const model = String(msg.model || '').trim().slice(0, 200);
+          const map = { ...(this.context.globalState.get(PRESET_MODELS_KEY, {}) || {}) };
+          if (!provider && !model) delete map[msg.id];
+          else map[msg.id] = { provider, model };
+          await this.context.globalState.update(PRESET_MODELS_KEY, map);
+          break;
+        }
         case 'setAttachment': {
           if (!ATTACHMENT_TYPES.includes(msg.value)) return;
           const map = { ...getAttachments(this.context), [msg.id]: msg.value };
@@ -1213,11 +1286,20 @@ class SidebarProvider {
 
   refresh() {
     if (!this.view) return;
+    const presets = listPresets(this.presetsDir);
+    const presetDefaults = {};
+    for (const p of presets) {
+      const d = resolvePresetAi(this.context, p, {});
+      presetDefaults[p.id] = { provider: d.provider, providerLabel: d.providerLabel, model: d.model };
+    }
     this.view.webview.postMessage({
       type: 'items',
       items: this.store.search(this.lastQuery),
-      presets: listPresets(this.presetsDir),
+      presets,
       attachments: getAttachments(this.context),
+      presetModels: this.context.globalState.get(PRESET_MODELS_KEY, {}) || {},
+      presetDefaults,
+      providers: PROVIDERS.map((p) => ({ id: p.id, label: p.label, defaultModel: p.defaultModel })),
       git: {
         ...gitStatusText(this.gitState),
         commits: this.gitState ? this.gitState.commits.map((c) => ({ hash: c.hash, label: `${c.short} ${c.subject}` })) : []

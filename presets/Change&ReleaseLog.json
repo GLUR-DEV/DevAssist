@@ -1,0 +1,8 @@
+{
+  "attachments": [
+    "diff"
+  ],
+  "defaultAttachment": "diff",
+  "provider": "Google Gemini",
+  "model": "gemini-3.5-flash-lite"
+}

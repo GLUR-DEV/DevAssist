@@ -111,6 +111,8 @@ function getHtml(cspSource) {
   .commitpick { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; font-size: 0.9em; }
   .commitpick .row { gap: 4px; }
   .commitpick select { flex: 1; min-width: 0; }
+  .actions.model-row { flex-wrap: wrap; align-items: center; }
+  .actions .model-in { flex: 1; min-width: 90px; width: auto; padding: 2px 4px; font-size: 0.85em; }
   .actions select.attach { width: auto; margin-left: auto; padding: 2px 4px; font-size: 0.85em; }
   .actions .attach-label { margin-left: auto; align-self: center; font-size: 0.8em; color: var(--vscode-descriptionForeground); }
   .actions .attach-label + select.attach { margin-left: 4px; }
@@ -213,6 +215,9 @@ function getHtml(cspSource) {
   $('refreshGit').addEventListener('click', function () { vscode.postMessage({ type: 'refreshGit' }); });
 
   var attachments = {};
+  var presetModels = {};
+  var presetDefaults = {};
+  var providerList = [];
 
   function renderCommits(git) {
     var sel = $('commit');
@@ -310,26 +315,72 @@ function getHtml(cspSource) {
       lbl.className = 'attach-label';
       lbl.textContent = 'Attachments';
       actions.appendChild(lbl);
+      var cfg = p.config || { attachments: ['none', 'diff', 'project'], defaultAttachment: 'none' };
+      var attLabels = { none: 'None', diff: 'Git diff', project: 'Project files' };
       var att = document.createElement('select');
       att.className = 'attach';
       att.title = 'What to send with this prompt';
-      var key = function (id) { return String(id || '').toLowerCase().replace(/[^a-z0-9.]/g, ''); };
-      var fixedProject = key(p.id) === 'createreadme.txt' || key(p.id) === 'checkreadme.txt';
-      var fixedDiff = key(p.id) === 'updatereadme.txt';
-      (fixedProject ? [['project', 'Project files']] : fixedDiff ? [['diff', 'Git diff']] : [['none', 'None'], ['diff', 'Git diff'], ['project', 'Project files']]).forEach(function (o) {
+      cfg.attachments.forEach(function (a) {
         var opt = document.createElement('option');
-        opt.value = o[0];
-        opt.textContent = o[1];
+        opt.value = a;
+        opt.textContent = attLabels[a] || a;
         att.appendChild(opt);
       });
-      att.value = fixedProject ? 'project' : fixedDiff ? 'diff' : (attachments[p.id] === 'diff' || attachments[p.id] === 'project' ? attachments[p.id] : 'none');
-      att.disabled = fixedProject || fixedDiff;
+      att.value = cfg.attachments.indexOf(attachments[p.id]) >= 0 ? attachments[p.id] : cfg.defaultAttachment;
+      att.disabled = cfg.attachments.length < 2;
       att.addEventListener('change', function () {
         attachments[p.id] = att.value;
         vscode.postMessage({ type: 'setAttachment', id: p.id, value: att.value });
       });
       actions.appendChild(att);
       li.appendChild(actions);
+
+      var mrow = document.createElement('div');
+      mrow.className = 'actions model-row';
+      var mlbl = document.createElement('span');
+      mlbl.className = 'attach-label';
+      mlbl.style.marginLeft = '0';
+      mlbl.textContent = 'Model';
+      var ov = presetModels[p.id] || {};
+      var def = presetDefaults[p.id] || { provider: '', providerLabel: '', model: '' };
+      var psel = document.createElement('select');
+      psel.className = 'attach';
+      psel.style.marginLeft = '4px';
+      psel.title = 'AI provider for this preset';
+      var o0 = document.createElement('option');
+      o0.value = '';
+      o0.textContent = 'Default (' + (def.providerLabel || def.provider) + ')';
+      psel.appendChild(o0);
+      providerList.forEach(function (pr) {
+        var o = document.createElement('option');
+        o.value = pr.id;
+        o.textContent = pr.label;
+        psel.appendChild(o);
+      });
+      psel.value = ov.provider || '';
+      var min = document.createElement('input');
+      min.type = 'text';
+      min.className = 'model-in';
+      min.spellcheck = false;
+      min.title = 'Model for this preset (empty = default)';
+      min.value = ov.model || '';
+      function modelHint() {
+        if (!psel.value) return def.model || '';
+        var pr = providerList.filter(function (x) { return x.id === psel.value; })[0];
+        return pr ? pr.defaultModel : '';
+      }
+      min.placeholder = modelHint();
+      function saveModel() {
+        presetModels[p.id] = { provider: psel.value, model: min.value.trim() };
+        min.placeholder = modelHint();
+        vscode.postMessage({ type: 'setPresetModel', id: p.id, provider: psel.value, model: min.value.trim() });
+      }
+      psel.addEventListener('change', saveModel);
+      min.addEventListener('change', saveModel);
+      mrow.appendChild(mlbl);
+      mrow.appendChild(psel);
+      mrow.appendChild(min);
+      li.appendChild(mrow);
       ul.appendChild(li);
     });
   }
@@ -396,6 +447,9 @@ function getHtml(cspSource) {
     var msg = e.data;
     if (msg.type === 'items') {
       attachments = msg.attachments || {};
+      presetModels = msg.presetModels || {};
+      presetDefaults = msg.presetDefaults || {};
+      providerList = msg.providers || [];
       render(msg.items);
       renderPresets(msg.presets || []);
       if (msg.git) {
