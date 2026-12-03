@@ -51,6 +51,7 @@ Settings are stored by the extension and changed in the sidebar Settings form.
 - `devAssist.autoTag`: tag pushed commits `vX.Y.Z`. Default `false`.
 - `devAssist.autoRelease`: publish a GitHub release after tagging. Requires autotag. Default `false`.
 - `devAssist.releaseTitle`: release title source, `version` or `commit`. Default `version`.
+- `devAssist.versionOverride`: version used by autotag and releases instead of the detected version. Default empty.
 - `devAssist.attachments`: attachment choice per preset, `none`, `diff`, `project`, or `diff+project`.
 - `devAssist.presetModels`: provider and model override per preset.
 - `devAssist.readmePath`: README location per workspace. Default `README.md`.

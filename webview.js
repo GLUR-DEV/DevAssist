@@ -287,9 +287,14 @@ function getHtml(cspSource) {
   function saveState() {
     vscode.setState({ versionOverride: versionEl.value, pProvider: pProviderEl.value || pProviderWanted, pModel: pModelEl.value, pAttach: pAttachEl.value });
   }
+  // Tell the extension about the override, so autotag and the release use the same version as the presets.
+  function sendVersionOverride() {
+    vscode.postMessage({ type: 'versionOverride', value: versionEl.value });
+  }
   versionEl.addEventListener('input', function () {
     versionEl.classList.remove('invalid');
     saveState();
+    sendVersionOverride();
   });
 
   // Save and Upload .txt stay disabled until provider, model and attachments are all filled in.
@@ -669,6 +674,7 @@ function getHtml(cspSource) {
   });
 
   vscode.postMessage({ type: 'ready' });
+  sendVersionOverride();
 })();
 </script>
 </body>

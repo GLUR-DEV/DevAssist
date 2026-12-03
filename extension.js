@@ -181,6 +181,7 @@ const RELEASE_TITLE_KEY = 'devAssist.releaseTitle'; // 'version' | 'commit'
 const RELEASE_TITLES = ['version', 'commit'];
 const apiKeySecret = (providerId) => `devAssist.apiKey.${providerId}`;
 const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'none' | 'diff' | 'project' | 'diff+project' }
+const VERSION_OVERRIDE_KEY = 'devAssist.versionOverride'; // sidebar "Version override", also used by autotag
 const PRESET_MODELS_KEY = 'devAssist.presetModels'; // { [presetId]: { provider, model } } sidebar overrides
 const ATTACH_BOTH = 'diff+project';
 const ATTACHMENT_CHOICES = ['none', 'diff', 'project', ATTACH_BOTH]; // every value the attachments dropdown can hold
@@ -1124,7 +1125,17 @@ class AutoRelease {
       const run = { head: st.hash }; // the HEAD we expect; moves forward when we commit the README
 
       // 1. Tag (and release): only when a new tag is created for this commit.
-      let version = await versionFor(root, st.hash, commits);
+      // The sidebar's Version override wins over the commit message / package.json, like it does for presets.
+      const savedOverride = this.context.globalState.get(VERSION_OVERRIDE_KEY, '');
+      const override = normalizeVersion(savedOverride);
+      let version = '';
+      if (override) {
+        version = override;
+        log(`Using the Version override ${override} for the tag and release.`);
+      } else {
+        if (override === null) log(`Ignoring the Version override "${savedOverride}": it is not a valid version.`);
+        version = await versionFor(root, st.hash, commits);
+      }
       if (!version) {
         log('No vX.Y.Z in the commit message and no "version" in package.json; asking for a version.');
         version = await promptForVersion(`No version was found for commit ${shortHash(st.hash)}.`);
@@ -1201,8 +1212,10 @@ class AutoRelease {
       const name = getAutomation(this.context).releaseTitle === 'commit' && subject ? subject : tag;
       const url = await createRelease({ token: session.accessToken, repo, tag, name, body });
       log(`Published GitHub release ${tag} titled "${name}"${url ? ': ' + url : ''}.`);
-      const pick = await vscode.window.showInformationMessage(`DevAssist: published GitHub release ${tag}.`, 'Open');
-      if (pick && url) vscode.env.openExternal(vscode.Uri.parse(url));
+      // Not awaited: a toast with a button only resolves when dismissed, which would leave the check "running".
+      vscode.window.showInformationMessage(`DevAssist: published GitHub release ${tag}.`, 'Open').then((pick) => {
+        if (pick && url) vscode.env.openExternal(vscode.Uri.parse(url));
+      });
     } catch (err) {
       log(`Failed to create GitHub release ${tag}: ${err.message}`);
       vscode.window.showErrorMessage(`DevAssist: could not create GitHub release ${tag} — ${err.message}`);
@@ -1368,6 +1381,9 @@ class SidebarProvider {
         case 'ready':
           this.refresh();
           this.refreshGit();
+          break;
+        case 'versionOverride':
+          await this.context.globalState.update(VERSION_OVERRIDE_KEY, String(msg.value || '').trim());
           break;
         case 'refreshGit':
           await this.refreshGit();
