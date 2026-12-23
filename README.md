@@ -1,10 +1,11 @@
 # DevAssist
 
-DevAssist is a VS Code extension for developers that runs AI presets on your git diff or project files to write commit messages, changelogs, release notes and READMEs. It can also tag pushed commits, publish GitHub releases, upload logs to Azure and keep a searchable library of saved text.
+DevAssist is a VS Code extension for developers that runs AI presets on your git diff or project files to write commit messages, changelogs, release notes and READMEs. It can also write your GitHub profile README from your public repositories. It can also tag pushed commits, publish GitHub releases, upload logs to Azure and keep a searchable library of saved text.
 
 ## Features
 
 - **Presets**: click **Run** on `CommitMessage`, `Change&ReleaseLog`, `CreateReadme` or `UpdateReadme` to send its prompt, with a git diff or project files, to an AI provider.
+- **Profile README**: click **Run** on `CreateProfileReadme` or `UpdateProfileReadme` to design or correct the README on your GitHub profile.
 - **Choice of provider**: use Google Gemini, Claude Code, OpenRouter, Groq, Mistral, GitHub Models or a custom OpenAI-compatible endpoint.
 - **Logs for all versions**: generate changelogs, release notes or both for every version in the repository's history.
 - **Multiple repositories**: when the workspace holds more than one git repository, pick which one DevAssist works on.
@@ -19,8 +20,9 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 
 - VS Code 1.80.0 or later.
 - Git, for diffs, project files, autotag and releases.
-- For AI presets, Claude Code signed in to your account, or an API key for another provider. All four presets default to Claude Code.
+- For AI presets, Claude Code signed in to your account, or an API key for another provider. All presets default to Claude Code.
 - Node.js and npm, to package the extension.
+- For the profile presets, a public GitHub profile with at least one public repository. No GitHub sign-in is needed.
 - For releases, a GitHub `origin` remote and a GitHub account.
 - For Azure upload, a Microsoft account with access to a storage account and the Storage Blob Data Contributor role on it.
 
@@ -76,6 +78,8 @@ The version comes from the override first. Otherwise a selected commit uses the 
 | `Change&ReleaseLog` | Git diff | A changelog and release notes, saved as files. |
 | `CreateReadme` | Project files | A complete README. |
 | `UpdateReadme` | Git diff (default), project files or both, plus the current README | Edits applied to the existing README. |
+| `CreateProfileReadme` | Public GitHub profile and the repositories you tick | A profile README and banner in `output/profile/`. |
+| `UpdateProfileReadme` | Public GitHub profile, repositories and live profile README | An edited copy of it in `output/profile/`. |
 
 ### Generate a changelog and release notes
 
@@ -101,6 +105,19 @@ To cover the whole history, choose **Changelogs and release logs**, **Changelogs
 - It can ask you to remove lines that document names the diff removes.
 - If the model reports no changes but the diff suggests stale lines, a second request is sent automatically.
 - The file is saved and opened for review. It is not committed.
+
+### Create or update your GitHub profile README
+
+Both presets read public GitHub data without signing in, so private repositories are never included. The profile is the owner of the active repository's GitHub remote, unless you enter a **GitHub username** in Settings. The **Git diff from** and **Version override** fields are not used.
+
+- `CreateProfileReadme` lists your public repositories with the six most recently pushed ticked. It writes a banner, contact links, an introduction, a card for each project and a tile for each skill. Clicking a card opens the project's code, and other links such as a live site are buttons under it. A site and its admin app can share one card.
+- `UpdateProfileReadme` starts from the README that is live on your profile and makes small edits, such as outdated descriptions, missing skills and broken links. It reads up to 20 repositories in full.
+
+The result is saved to `output/profile/` in the active repository. DevAssist asks before replacing a different draft and warns about links that are not in your GitHub data. Nothing on GitHub is changed. To publish, copy `README.md` and the `assets` folder into your `<username>/<username>` repository, then commit and push.
+
+The prompts use short tokens such as `{{skill: Python | python}}` and `{{card: ...}}`, which DevAssist turns into images with light and dark versions. They are SVG files saved in `assets` beside the README, so your profile does not depend on an outside badge service. While saving, DevAssist downloads the logos from the Simple Icons package on cdn.jsdelivr.net. A logo that cannot be found is replaced by letters. Generated images left over from an earlier draft are removed from the draft's `assets` folder.
+
+GitHub allows 60 requests an hour without signing in. A run uses two, plus one for each repository it reads in full.
 
 ### Tag and release on push
 
@@ -151,6 +168,7 @@ Change these in the DevAssist Settings form unless noted. API keys are kept in V
 | Auto releaselog | Publishes a GitHub release. Requires Autotag | Off |
 | Release title | Version number or commit message | Version number |
 | README location | README used by the README presets, saved per project | `README.md` |
+| GitHub username | Whose public profile the profile presets read | Owner of the repository's GitHub remote |
 | Send generated logs to Azure | Don't send, Changelogs, Release logs or Both | Don't send |
 | Storage account | Azure storage account to upload to, chosen after Microsoft sign-in | Empty |
 | Container | Destination container | Empty |
@@ -171,7 +189,7 @@ Default models:
 | GitHub Models | `openai/gpt-4o-mini` |
 | Custom | None |
 
-`CommitMessage` and `Change&ReleaseLog` use `haiku`. `CreateReadme` and `UpdateReadme` use `sonnet`.
+`CommitMessage` and `Change&ReleaseLog` use `haiku`. The four README presets use `sonnet`.
 
 ## Development
 
@@ -187,6 +205,7 @@ Default models:
 - `gemini.js`: Gemini API requests.
 - `git.js`: git diffs, versions, tags and file collection.
 - `github.js`: GitHub release creation.
+- `profile.js`: public GitHub profile data, and the images for profile READMEs.
 - `azure.js`: Azure storage account lookup, containers and Blob Storage uploads.
 - `taskboard.js`: link with Task Board.
 - `presets/`: a prompt (`.txt`) and its defaults (`.json`) for each preset.

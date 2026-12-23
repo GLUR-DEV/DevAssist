@@ -1,0 +1,8 @@
+{
+  "attachments": [
+    "profile"
+  ],
+  "defaultAttachment": "profile",
+  "provider": "claude-code",
+  "model": "sonnet"
+}

@@ -12,6 +12,7 @@ const { PROVIDERS, getProvider, generate } = require('./providers');
 const { findClaude, authStatus, AUTH_ENV } = require('./claudecode');
 const { createRelease } = require('./github');
 const azure = require('./azure');
+const profile = require('./profile');
 const { TaskBoardLink } = require('./taskboard');
 
 /* ------------------------------- Logging ------------------------------- */
@@ -118,6 +119,7 @@ class Store {
 //     "attachments": ["diff", "project"],  // attachments the preset can use: "diff", "project" (and "none" to also offer no attachment)
 //                                          // ["diff", "project"] gives 3 dropdown items: Git diff, Project files, Git diff + project files;
 //                                          // a single attachment locks the dropdown. At most 2 attachments are ever combined.
+//                                          // ["profile"] is for the profile README presets: your public GitHub profile and repositories
 //     "defaultAttachment": "diff",         // used until the person picks another: one of the dropdown items, e.g. "diff", "project", "diff+project"
 //     "provider": "",                      // default AI provider for this preset ("" = the one in Settings)
 //     "model": ""                          // default model for this preset ("" = the one set for the provider)
@@ -126,6 +128,7 @@ class Store {
 // Turns a preset JSON's "attachments" list into the dropdown items. Only "diff" and "project" are real
 // attachments, so at most two can ever be combined: ["diff","project"] -> diff, project, diff+project.
 function attachmentChoices(list) {
+  if (list.includes('profile')) return ['profile']; // never combined with a repository's own diff or files
   const real = ['diff', 'project'].filter((a) => list.includes(a)).sort((a, b) => list.indexOf(a) - list.indexOf(b));
   const choices = [];
   if (list.includes('none')) choices.push('none');
@@ -196,6 +199,9 @@ const presetKey = (id) => String(id || '').toLowerCase().replace(/[^a-z0-9.]/g, 
 const isPreset = (id, name) => presetKey(id) === presetKey(name);
 const README_PRESET = 'UpdateReadMe.txt'; // gets the current README.md + the diff, returns EDIT blocks that DevAssist applies to README.md
 const CREATE_README_PRESET = 'CreateReadMe.txt'; // gets the whole project, returns a new README
+const CREATE_PROFILE_PRESET = 'CreateProfileReadme.txt'; // gets the public GitHub profile, returns a new profile README
+const UPDATE_PROFILE_PRESET = 'UpdateProfileReadme.txt'; // the same plus the live profile README, returns EDIT blocks
+const GITHUB_USER_KEY = 'devAssist.githubUser'; // whose profile the profile presets read; '' = the owner of the origin remote
 const README_PATH_KEY = 'devAssist.readmePath'; // per workspace; relative to the repo root (or absolute)
 const README_DEFAULT_PATH = 'README.md';
 const README_TEMPERATURE = 0.2; // keep README rewrites close to the original
@@ -891,6 +897,138 @@ async function readyAi(context, preset) {
   return { ...ai, apiKey, claudePath };
 }
 
+/* --------------------------- Profile READMEs --------------------------- */
+const PROFILE_DIR = 'output/profile';
+
+// The GitHub username from Settings, else the owner of the repository's origin remote. '' when neither is known.
+async function profileUser(context, root) {
+  const set = String(context.globalState.get(GITHUB_USER_KEY, '') || '').trim();
+  return set || (root ? (await githubRepo(root)).split('/')[0] : '');
+}
+
+// Saves the profile README and its images to <base>/output/profile/, asking before replacing a different draft.
+async function saveProfileReadme(base, tokens, login) {
+  const { text, assets } = profile.expandTokens(tokens);
+  const { files, missing } = await profile.renderAssets(assets);
+  const names = Object.keys(files);
+  const target = path.join(base, PROFILE_DIR, 'README.md');
+  let previous = null;
+  try { previous = fs.readFileSync(target, 'utf8'); } catch { /* none yet */ }
+  if (vscode.workspace.textDocuments.some((d) => d.uri.fsPath === target && d.isDirty)) {
+    vscode.window.showWarningMessage(`DevAssist: ${PROFILE_DIR}/README.md has unsaved changes, so it was left alone. The new version is open in a new tab.`);
+    return openUntitled(text, 'markdown');
+  }
+  if (previous !== null && previous !== text) {
+    const pick = await vscode.window.showWarningMessage(`DevAssist: ${PROFILE_DIR}/README.md already exists. Replace it and its images?`, { modal: true }, 'Replace');
+    if (pick !== 'Replace') return openUntitled(text, 'markdown');
+  }
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, text, 'utf8');
+    const dir = path.join(base, PROFILE_DIR, 'assets');
+    if (names.length) fs.mkdirSync(dir, { recursive: true });
+    // Images left over from an earlier draft would be copied to the profile too. Only DevAssist's own names go.
+    for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+      if (profile.ASSET_FILE.test(f) && !files[`assets/${f}`]) fs.unlinkSync(path.join(dir, f));
+    }
+    for (const name of names) fs.writeFileSync(path.join(base, PROFILE_DIR, name), files[name], 'utf8');
+  } catch (err) {
+    vscode.window.showErrorMessage(`DevAssist: could not save to ${PROFILE_DIR} — ${err.message}`);
+    return openUntitled(text, 'markdown');
+  }
+  const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(target));
+  await vscode.window.showTextDocument(doc, { preview: false });
+  if (text.includes('{{')) vscode.window.showWarningMessage('DevAssist: some {{...}} lines in the profile README could not be turned into images. Correct or remove them before publishing.');
+  if (missing.length) vscode.window.showWarningMessage(`DevAssist: no logo was found for ${missing.join(', ')}, so letters are shown instead. Check the logo names or your connection.`);
+  vscode.window.showInformationMessage(`DevAssist: saved the profile README to ${PROFILE_DIR}/. Review it, then copy ${names.length ? 'README.md and the assets folder' : 'README.md'} into your ${login}/${login} repository.`);
+}
+
+// CreateProfileReadme and UpdateProfileReadme. They read public GitHub data only, and nothing on GitHub is changed.
+async function runProfilePreset(context, presetText, preset, ai, root) {
+  const isUpdate = isPreset(preset.id, UPDATE_PROFILE_PRESET);
+  const base = root || workspaceDir();
+  if (!base) return vscode.window.showWarningMessage('DevAssist: open a folder first, so the profile README can be saved to it.');
+  const wanted = await profileUser(context, root);
+  if (!profile.USER_RE.test(wanted)) {
+    const pick = await vscode.window.showWarningMessage('DevAssist: enter your GitHub username in Settings to use the profile presets.', 'Open Settings');
+    if (pick) vscode.commands.executeCommand('devAssist.openSettings');
+    return;
+  }
+  const progress = (title, task) => vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: `DevAssist: ${title}…`, cancellable: true }, (_p, token) => task(token));
+
+  let tokens;
+  let login;
+  try {
+    const data = await progress(`reading ${wanted}'s public GitHub profile`, (token) => profile.fetchProfile(wanted, token));
+    login = data.user.login;
+    if (!data.repos.length) return vscode.window.showWarningMessage(`DevAssist: ${login} has no public repositories to describe.`);
+    if (isUpdate && !data.readme.trim()) {
+      return vscode.window.showWarningMessage(`DevAssist: ${login} has no profile README on GitHub yet. Run CreateProfileReadme first.`);
+    }
+    const own = data.repos.filter((r) => !r.fork);
+    let chosen = own.slice(0, profile.MAX_DETAILS);
+    if (!isUpdate) {
+      const suggested = new Set(own.filter((r) => !r.archived).slice(0, 6));
+      const picks = await vscode.window.showQuickPick(
+        [...own, ...data.repos.filter((r) => r.fork)].map((r) => ({
+          label: r.name, description: [r.language, r.fork && 'fork', r.archived && 'archived'].filter(Boolean).join(' · '),
+          detail: r.description || '', picked: suggested.has(r), r
+        })),
+        { canPickMany: true, title: 'DevAssist: projects to feature', placeHolder: `Tick up to ${profile.MAX_DETAILS}. Six fit the layout best.`, ignoreFocusOut: true }
+      );
+      if (!picks || !picks.length) return;
+      if (picks.length > profile.MAX_DETAILS) return vscode.window.showWarningMessage(`DevAssist: pick ${profile.MAX_DETAILS} projects or fewer.`);
+      chosen = picks.map((p) => p.r);
+    }
+    const detailed = await progress('reading the repositories', (token) => profile.fetchDetails(login, chosen, token));
+    const current = profile.collapseTokens(data.readme);
+    const facts = profile.profileFacts(data.user, detailed, own.filter((r) => !chosen.includes(r)));
+    let prompt = `Date: ${localDate()}\n\n${presetText.trim()}\n\n${facts}`;
+    if (current.trim()) prompt += `\n${isUpdate ? '' : '## Current profile README\n'}=====BEGIN README=====\n${current.trimEnd()}\n=====END README=====\n`;
+    prompt += isUpdate
+      ? '\n## Your task now\nDo NOT output the README. Compare it with the facts above and reply with EDIT blocks (or NO CHANGES) only. Each FIND must be whole lines copied exactly from the README.'
+      : '\n## Your task now\nWrite the new profile README. Follow the Layout exactly and start with the banner line.';
+    if (!(await confirmLarge(prompt, ai.model))) return;
+
+    const output = await progress(`running "${preset.title}" on ${ai.model} (${ai.providerLabel})`, (token) => generate({
+      provider: ai.provider, baseUrl: ai.baseUrl, apiKey: ai.apiKey, claudePath: ai.claudePath, model: ai.model, prompt, token,
+      temperature: isUpdate ? README_TEMPERATURE : undefined
+    }));
+
+    if (isUpdate) {
+      const { edits, none } = parseReadmeEdits(output);
+      const r = applyReadmeEdits(current, edits);
+      log(`${preset.title}: ${r.applied.length} of ${edits.length} edit(s) applied. Skipped: ${r.skipped.join('; ') || 'none'}.`);
+      const rewrite = r.applied.length ? readmeRewriteReason(current, r.next) : '';
+      if (!r.applied.length || rewrite) {
+        const why = rewrite ? `the model's edits would rewrite it (${rewrite}), so they were ignored`
+          : none ? 'the model says it needs no changes' : 'none of the model\'s edits could be applied';
+        const pick = await vscode.window.showWarningMessage(`DevAssist: the profile README was not changed: ${why}.`, 'Show model reply');
+        if (pick) await openUntitled(output);
+        return;
+      }
+      if (r.skipped.length) vscode.window.showWarningMessage(`DevAssist: some edits were skipped: ${r.skipped.join('; ')}.`);
+      tokens = r.next;
+    } else {
+      tokens = fitReadme(output, null);
+      const start = tokens.search(/\{\{\s*banner\s*:/);
+      if (start < 0) {
+        vscode.window.showErrorMessage('DevAssist: the model did not follow the profile layout, so nothing was saved. Its reply is open in a new tab.');
+        return openUntitled(output);
+      }
+      const fenced = /^```/m.test(tokens.slice(0, start));
+      tokens = tokens.slice(start); // drops any preamble, and the code fence it may have opened
+      if (fenced) tokens = tokens.replace(/\n```[ \t]*(?:\n[\s\S]*)?$/, '\n');
+    }
+    const unknown = profile.unknownLinks(tokens, facts + '\n' + data.readme);
+    if (unknown.length) vscode.window.showWarningMessage(`DevAssist: check these links, which are not in your GitHub data: ${unknown.join(', ')}`);
+  } catch (err) {
+    return vscode.window.showErrorMessage(`DevAssist: ${err.message}`);
+  }
+  return saveProfileReadme(base, tokens, login);
+}
+
 async function runPreset(context, presetsDir, preset, selection, versionOverride, root) {
   const override = normalizeVersion(versionOverride);
   if (override === null) {
@@ -900,6 +1038,9 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
   if (!ai) return;
   const { apiKey, claudePath, model } = ai;
   const presetText = fs.readFileSync(path.join(presetsDir, preset.id), 'utf8');
+  if (isPreset(preset.id, CREATE_PROFILE_PRESET) || isPreset(preset.id, UPDATE_PROFILE_PRESET)) {
+    return runProfilePreset(context, presetText, preset, ai, root);
+  }
   const isCreateReadme = isPreset(preset.id, CREATE_README_PRESET);
   const isUpdateReadme = isPreset(preset.id, README_PRESET);
   const attachment = presetAttachment(context, preset); // allowed choices and the default come from the preset's JSON
@@ -1606,6 +1747,7 @@ class SidebarProvider {
       baseUrl: g.get(CUSTOM_URL_KEY, ''),
       claudePath: g.get(CLAUDE_PATH_KEY, ''),
       readmePath: getReadmePath(this.context),
+      githubUser: g.get(GITHUB_USER_KEY, ''),
       ...getAutomation(this.context),
       azure: getAzureSettings(this.context)
     });
@@ -1795,6 +1937,7 @@ class SidebarProvider {
           await g.update(AUTOTAG_KEY, !!msg.autoTag);
           await g.update(AUTORELEASE_KEY, !!msg.autoTag && !!msg.autoRelease);
           await g.update(RELEASE_TITLE_KEY, RELEASE_TITLES.includes(msg.releaseTitle) ? msg.releaseTitle : 'version');
+          await g.update(GITHUB_USER_KEY, String(msg.githubUser || '').trim().replace(/^@/, ''));
           const az = msg.azure || {};
           await g.update(AZURE_SEND_KEY, AZURE_SENDS.includes(az.send) ? az.send : 'off');
           await g.update(AZURE_CONTAINER_KEY, String(az.container || '').trim());

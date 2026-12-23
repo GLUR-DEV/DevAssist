@@ -180,6 +180,10 @@ function getHtml(cspSource) {
       </div>
       <span class="hint">The README that UpdateReadMe and CreateReadMe use. Relative to the repository root; saved for this project. Default README.md.</span>
     </label>
+    <label>GitHub username
+      <input id="githubUser" type="text" spellcheck="false" placeholder="Owner of the repository's GitHub remote" />
+      <span class="hint">Whose public profile CreateProfileReadme and UpdateProfileReadme read. Empty uses the owner of the active repository.</span>
+    </label>
     <h3>Azure upload</h3>
     <label>Send generated logs to Azure
       <select id="azureSend">
@@ -493,7 +497,7 @@ function getHtml(cspSource) {
       lbl.textContent = 'Attachments';
       actions.appendChild(lbl);
       var cfg = p.config || { attachments: ['none', 'diff', 'project', 'diff+project'], defaultAttachment: 'none' };
-      var attLabels = { none: 'None', diff: 'Git diff', project: 'Project files', 'diff+project': 'Git diff + project files' };
+      var attLabels = { none: 'None', diff: 'Git diff', project: 'Project files', 'diff+project': 'Git diff + project files', profile: 'GitHub profile' };
       var att = document.createElement('select');
       att.className = 'attach';
       att.title = 'What to send with this prompt';
@@ -700,6 +704,7 @@ function getHtml(cspSource) {
       autoRelease: $('autoRelease').checked,
       releaseTitle: $('releaseTitle').value,
       readmePath: $('readmePath').value,
+      githubUser: $('githubUser').value,
       azure: {
         send: $('azureSend').value,
         accountUrl: az.url,
@@ -746,6 +751,7 @@ function getHtml(cspSource) {
       $('baseUrl').value = msg.baseUrl || '';
       $('claudePath').value = msg.claudePath || '';
       $('readmePath').value = msg.readmePath || 'README.md';
+      $('githubUser').value = msg.githubUser || '';
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
       $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';
