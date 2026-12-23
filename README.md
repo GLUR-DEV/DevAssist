@@ -1,94 +1,181 @@
 # DevAssist
 
-DevAssist saves pasted text and `.txt` uploads locally inside VS Code, then lets you list, open, search, and delete them. It also runs AI prompt presets against git diffs and project files, and can tag and release pushed commits automatically.
+DevAssist is a VS Code extension for developers that runs AI presets on your git diff or project files to write commit messages, changelogs, release notes and READMEs. It can also tag pushed commits, publish GitHub releases, upload logs to Azure and keep a searchable library of saved text.
 
 ## Features
 
-- Save text by pasting it in the **DevAssist** sidebar or uploading a `.txt` file; each item is stored locally with a title.
-- List, open, search, and delete saved items from the sidebar or from the Command Palette commands.
-- Run prompt presets with an attachment of none, the git diff, the project files, or both.
-- Choose the diff source in the sidebar: uncommitted changes or any commit in history.
-- Configure provider, API keys, models, base URL, README location, autotag, and auto release in the sidebar Settings form.
-- When a commit is pushed, the automation watches git refs, tags it `vX.Y.Z`, pushes the tag, and optionally publishes a GitHub release from `output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md`.
+- **Presets**: click **Run** on `CommitMessage`, `Change&ReleaseLog`, `CreateReadme` or `UpdateReadme` to send its prompt, with a git diff or project files, to an AI provider.
+- **Choice of provider**: use Google Gemini, Claude Code, OpenRouter, Groq, Mistral, GitHub Models or a custom OpenAI-compatible endpoint.
+- **Saved text**: paste text or upload `.txt` files, then list, open, search and delete them.
+- **Git status**: the sidebar shows the branch and the files and lines changed since the last push.
+- **Autotag**: when enabled, a pushed commit is tagged `vX.Y.Z` and the tag is pushed.
+- **Auto releaselog**: when enabled, a newly created tag gets a published GitHub release built from your release notes.
+- **Azure upload**: when enabled, generated changelogs or release notes are sent to an Azure Blob Storage container.
+
+## Requirements
+
+- VS Code 1.80.0 or later.
+- Git, for diffs, project files, autotag and releases.
+- For AI presets, Claude Code signed in to your account, or an API key for another provider. All four presets default to Claude Code.
+- Node.js and npm, to package the extension.
+- For releases, a GitHub `origin` remote and a GitHub account.
+- For Azure upload, a storage account and an existing container.
 
 ## Installation
 
-Build the extension with `npm run package`, which runs `vsce package`. This produces a `.vsix` file. Install it in VS Code with **Extensions: Install from VSIX...** and select the file. The `.vscodeignore` file excludes `.vscode/`, `.gitignore`, `node_modules/`, `package-lock.json`, and `*.vsix` from the package. The repo is at https://github.com/GLUR-DEV/DevAssist.git.
+1. Clone the repository and install the development dependencies:
+
+```
+git clone https://github.com/GLUR-DEV/DevAssist.git
+cd DevAssist
+npm install
+```
+
+2. Build the package:
+
+```
+npm run package
+```
+
+3. In VS Code, run **Extensions: Install from VSIX...** and select the generated `.vsix` file.
+
+The code loads `./claudecode`, and `package.json` names `placeholder.svg` as the icon. Neither file is tracked in the repository, so a fresh clone needs both added.
 
 ## Usage
 
-Open the **DevAssist** sidebar from the activity bar to begin.
+### Set up a provider
 
-**Save text**
-Choose a provider, a model, and attachments, paste text into the content box, enter a title, and click **Save**. Or click **Upload .txt** to add a text file. The same actions run from the Command Palette as `devAssist.addFromClipboard` and `devAssist.addFromFile`.
+Open the **DevAssist** view in the activity bar. Click the gear icon or run **DevAssist: Settings**.
 
-**Work with saved items**
-The sidebar list shows every saved item with its title, size, and source. Click **Open** to view an item, type in the search box to filter titles and contents, or click **Delete** to remove an item. The Command Palette also offers `devAssist.list`, `devAssist.search`, and `devAssist.delete`.
+- **Claude Code**: no API key is needed. Click **Sign in** to run Claude Code's sign-in in a terminal. Prompts count against your Claude plan's usage limits.
+- **Other providers**: select the provider, enter its API key and click **Save**.
 
-**Git panel and commit picker**
-The sidebar shows the current branch and a summary of unpushed changes. Use the **Git diff from** dropdown to run a preset against uncommitted changes or a selected commit. Optionally enter a **Version override** to use instead of the version detected from the commit or `package.json`.
+The shipped presets name Claude Code, so changing the provider in Settings does not change them. To use another provider, pick it in the **Model** row under each preset. You can enter a model there too.
 
-**Run a preset**
-Pick a preset, choose what to attach (none, git diff, project files, or both), and click **Run**. Prompts, diffs, and project files are sent to the selected AI provider.
+### Run a preset
 
-- `presets/Change&ReleaseLog.txt` attaches the git diff and writes `CHANGELOG-vX-Y-Z.md` and `RELEASE_NOTES-vX-Y-Z.md` to `output/v<version>/` (or `output/` when no version is found), then opens them.
-- `presets/CheckReadme.txt` attaches the README and project files and opens an audit report in a new tab. The README is not changed.
-- `presets/CommitMessage.txt` attaches the git diff and opens a generated commit message in a new tab.
-- `presets/CreateReadme.txt` attaches the project files and creates or replaces `README.md`, asking before replacing an existing file.
-- `presets/UpdateReadme.txt` attaches the diff and project files and applies edits to the README, opening it for review. Nothing is committed or pushed.
+1. Under **Git diff from**, pick **Uncommitted changes** or a commit. Uncommitted changes cover tracked files only. A commit covers only that commit's changes.
+2. Optionally enter a **Version override** such as `1.2.3`.
+3. Pick the **Attachments** if the preset offers a choice.
+4. Click **Run**. **Open** shows the preset's prompt.
 
-**Settings**
-Click **Settings** (the gear icon) in the sidebar title to open the settings form (`devAssist.openSettings`).
+The prompt and attachments are sent to the selected provider's online service. Metadata such as the version, date and GitHub repository name can be included. DevAssist asks first if a request is larger than 500 KB.
 
-## Settings
+**Project files** sends the list of git-tracked files and the contents of readable ones. Lockfiles, binaries, license files, `README.md`, the chosen README, `node_modules/`, `output/` and files over 512 KB are listed without contents. Contents stop being added at a total of 2 MB.
 
-Settings are stored by the extension and changed in the sidebar Settings form.
+The version comes from the override first. Otherwise a selected commit uses the version in its message, then `package.json`. Uncommitted changes use `package.json`.
 
-- `devAssist.provider`: AI provider. Default `gemini`. Choices: Google Gemini, OpenRouter, Groq, Mistral, GitHub Models, Custom (OpenAI-compatible).
-- API keys: stored per provider in VS Code secrets as `devAssist.apiKey.<providerId>`.
-- `devAssist.models`: model per provider. Defaults: Google Gemini `gemini-3.5-flash-lite`, OpenRouter `qwen/qwen3-coder:free`, Groq `llama-3.3-70b-versatile`, Mistral `codestral-latest`, GitHub Models `openai/gpt-4o-mini`, Custom empty.
-- `devAssist.customBaseUrl`: base URL for the Custom provider. Default empty.
-- `devAssist.autoTag`: tag pushed commits `vX.Y.Z`. Default `false`.
-- `devAssist.autoRelease`: publish a GitHub release after tagging. Requires autotag. Default `false`.
-- `devAssist.releaseTitle`: release title source, `version` or `commit`. Default `version`.
-- `devAssist.versionOverride`: version used by autotag and releases instead of the detected version. Default empty.
-- `devAssist.attachments`: attachment choice per preset, `none`, `diff`, `project`, or `diff+project`.
-- `devAssist.presetModels`: provider and model override per preset.
-- `devAssist.readmePath`: README location per workspace. Default `README.md`.
-- `devAssist.azure.send`: send generated changelog and release logs to Azure Blob Storage. `off`, `changelog`, `release`, or `both`. Default `off`.
-- `devAssist.azure.auth`: `connectionString` or `entra` (Microsoft Entra ID sign in). Default `connectionString`.
-- `devAssist.azure.container`: Azure container name. Default empty.
-- `devAssist.azure.accountUrl`: storage account URL for Entra ID auth. Default empty.
-- `devAssist.azure.overwrite`: overwrite existing blobs. Default `false`.
-- Azure connection string: stored in VS Code secrets as `devAssist.azure.connectionString`.
+| Preset | Sends | Result |
+|---|---|---|
+| `CommitMessage` | Git diff | A commit message in a new tab. |
+| `Change&ReleaseLog` | Git diff | A changelog and release notes, saved as files. |
+| `CreateReadme` | Project files | A complete README. |
+| `UpdateReadme` | Git diff (default), project files or both, plus the current README | Edits applied to the existing README. |
 
-## Presets
+### Generate a changelog and release notes
 
-Each preset file in `presets/` is a prompt with an optional `.json` config that sets its attachments, default attachment, provider, and model.
+Run `Change&ReleaseLog`. If no version is found, you are asked for one. The files `CHANGELOG-vX-Y-Z.md` and `RELEASE_NOTES-vX-Y-Z.md` are saved to `output/vX.Y.Z/` and opened. They are then uploaded to Azure if you turned that on.
 
-- `presets/Change&ReleaseLog.txt`: sends the git diff. Writes `CHANGELOG-vX-Y-Z.md` and `RELEASE_NOTES-vX-Y-Z.md` under `output/v<version>/`. Provider Google Gemini, model `gemini-3.5-flash-lite`.
-- `presets/CheckReadme.txt`: sends the README and project files. Returns an audit report in a new tab; does not touch the README.
-- `presets/CommitMessage.txt`: sends the git diff. Returns a commit message in a new tab. Provider Google Gemini, model `gemini-3.5-flash-lite`.
-- `presets/CreateReadme.txt`: sends the project files. Creates or replaces `README.md`. Provider OpenRouter, model `nvidia/nemotron-3.5-super-vl:free`.
-- `presets/UpdateReadme.txt`: sends the diff, project files, and README. Applies edits to the README. Provider OpenRouter, model `nvidia/nemotron-3.5-super-vl:free`.
+### Create or update a README
+
+`CreateReadme` writes to the README location and asks before replacing a file. If you decline, the result opens in a new tab.
+
+`UpdateReadme` needs an existing README. It works as follows:
+
+- Edits that do not match exactly one place are skipped.
+- Edits that would largely rewrite the README are ignored.
+- It can ask you to remove lines that document names the diff removes.
+- If the model reports no changes but the diff suggests stale lines, a second request is sent automatically.
+- The file is saved and opened for review. It is not committed.
+
+### Tag and release on push
+
+Turn on **Autotag** in Settings. DevAssist then checks the latest commit at startup, after saving settings and when git refs change. Once the commit matches its remote branch, DevAssist creates the tag `vX.Y.Z` and pushes it without asking.
+
+The version comes from the **Version override**, then the commit message, then `package.json`. If none is found, you are asked. No new tag is pushed if the remote already has it or it exists locally on another commit.
+
+With **Auto releaselog** also on, a new tag is followed by a published GitHub release. You sign in to GitHub through VS Code. The body comes from `output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md`, so run `Change&ReleaseLog` before pushing.
+
+### Upload logs to Azure
+
+In Settings, set **Send generated logs to Azure**, the authentication method and the container name.
+
+- **Connection string**: an account key or SAS connection string.
+- **Microsoft Entra ID**: the storage account URL. You sign in at the first upload and need the Storage Blob Data Contributor role.
+
+Uploads happen automatically after a preset saves matching files. A failed upload is retried once.
+
+### Save and find text
+
+In the sidebar, enter a title and text, choose a provider, model and attachments, then click **Save**. **Upload .txt** adds files using the same three choices. Saved items can be searched by title or content, opened and deleted. They have no **Run** button.
+
+The same tasks are available from the Command Palette:
+
+- **DevAssist: Add Text from .txt File**
+- **DevAssist: Add Text from Clipboard**
+- **DevAssist: List / Open Saved Text**
+- **DevAssist: Search Saved Text**
+- **DevAssist: Delete Saved Text**
+
+Items are stored as files in the extension's VS Code global storage folder.
+
+## Configuration
+
+Change these in the DevAssist Settings form unless noted. API keys and the Azure connection string are kept in VS Code secrets.
+
+| Setting | What it does | Default |
+|---|---|---|
+| Provider | Provider used when a preset or sidebar choice names none | Google Gemini |
+| API key | Key for each provider except Claude Code | Empty |
+| Model | Model for each provider | See below |
+| Base URL | HTTPS endpoint for the custom provider | Empty |
+| Claude Code path | Location of Claude Code | Found automatically |
+| Autotag | Tags and pushes pushed commits | Off |
+| Auto releaselog | Publishes a GitHub release. Requires Autotag | Off |
+| Release title | Version number or commit message | Version number |
+| README location | README used by the README presets, saved per project | `README.md` |
+| Send generated logs to Azure | Don't send, Changelogs, Release logs or Both | Don't send |
+| Authentication | Connection string or Microsoft Entra ID | Connection string |
+| Connection string / Storage account URL | Where and how to connect to Azure | Empty |
+| Container name | Destination container | Empty |
+| Overwrite existing files | Replaces files already in the container | Off |
+| Attachments (under each preset) | What the preset sends | Set by the preset |
+| Model row (under each preset) | Provider and model override | Set by the preset |
+| Version override (sidebar) | Version for presets, tags and releases | Empty |
+
+Default models:
+
+| Provider | Model |
+|---|---|
+| Google Gemini | `gemini-3.5-flash-lite` |
+| Claude Code | `haiku` |
+| OpenRouter | `qwen/qwen3-coder:free` |
+| Groq | `llama-3.3-70b-versatile` |
+| Mistral | `codestral-latest` |
+| GitHub Models | `openai/gpt-4o-mini` |
+| Custom | None |
+
+`CommitMessage` and `Change&ReleaseLog` use `haiku`. `CreateReadme` and `UpdateReadme` use `sonnet`.
 
 ## Development
 
-Open the folder in VS Code and press F5, or use the **Run Extension** configuration in `.vscode/launch.json`, to launch an Extension Development Host. Run `npm run package` (`vsce package`) to build a `.vsix`. Requires VS Code `^1.80.0`.
+- **Run**: `launch.json` holds a **Run Extension** configuration. Place it in `.vscode/` so VS Code picks it up, then press F5.
+- **Debug**: open **View > Output** and select **DevAssist** to see why automation ran or was skipped.
+- **Package**: run `npm run package`.
 
 ## Project structure
 
-- `extension.js` — storage, presets, settings, commands, sidebar provider, and automation.
-- `webview.js` — sidebar HTML and client logic.
-- `providers.js` — AI provider clients (Gemini and OpenAI-compatible).
-- `gemini.js` — Gemini REST API caller.
-- `git.js` — git helpers: repo root, commits, diffs, tags, push state.
-- `azure.js` — Azure Blob Storage upload for generated changelog and release logs.
-- `github.js` — GitHub release creation.
-- `package.json` — manifest, commands, views, and scripts.
-- `.vscode/launch.json` — Run Extension debug configuration.
-- `presets/` — prompt preset `.txt` files with `.json` configs.
+- `extension.js`: activation, commands, storage, presets and automation.
+- `webview.js`: sidebar and settings interface.
+- `providers.js`: provider list and OpenAI-compatible requests.
+- `gemini.js`: Gemini API requests.
+- `git.js`: git diffs, versions, tags and file collection.
+- `github.js`: GitHub release creation.
+- `azure.js`: Azure Blob Storage uploads.
+- `presets/`: a prompt (`.txt`) and its defaults (`.json`) for each preset.
+- `package.json`: extension manifest.
+- `launch.json`: debug configuration.
 
 ## License
 
-UNLICENSED
+`UNLICENSED`, as stated in `package.json`.

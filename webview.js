@@ -143,9 +143,20 @@ function getHtml(cspSource) {
       <input id="baseUrl" type="text" spellcheck="false" placeholder="https://example.com/v1" />
       <span class="hint">OpenAI-compatible endpoint; /chat/completions is added automatically.</span>
     </label>
-    <label>API key
+    <label id="apiKeyRow">API key
       <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="Enter your API key" />
     </label>
+    <div id="claudeRow" class="settings" hidden>
+      <div id="claudeStatus" class="status"></div>
+      <div class="row">
+        <button id="claudeSignIn" class="secondary" type="button">Sign in</button>
+        <button id="claudeCheck" class="secondary" type="button">Check again</button>
+      </div>
+      <label>Claude Code path <span class="hint">(optional)</span>
+        <input id="claudePath" type="text" spellcheck="false" placeholder="Found automatically" />
+        <span class="hint">No API key: prompts run through Claude Code and count against your Claude plan's usage limits. Models: haiku, sonnet, opus.</span>
+      </label>
+    </div>
     <label>Model
       <input id="model" type="text" spellcheck="false" />
     </label>
@@ -167,7 +178,7 @@ function getHtml(cspSource) {
         <input id="readmePath" type="text" spellcheck="false" placeholder="README.md" style="flex:1;min-width:0" />
         <button id="browseReadme" class="secondary" type="button">Browse…</button>
       </div>
-      <span class="hint">The README that UpdateReadMe, CheckReadMe and CreateReadMe use. Relative to the repository root; saved for this project. Default README.md.</span>
+      <span class="hint">The README that UpdateReadMe and CreateReadMe use. Relative to the repository root; saved for this project. Default README.md.</span>
     </label>
     <h3>Azure upload</h3>
     <label>Send generated logs to Azure
@@ -537,7 +548,19 @@ function getHtml(cspSource) {
     $('model').value = st.models[st.current] || info.defaultModel || '';
     $('model').placeholder = info.defaultModel || 'Model name';
     $('baseUrlRow').hidden = st.current !== 'custom';
+    var claude = st.current === 'claude-code';
+    $('apiKeyRow').hidden = claude;
+    $('claudeRow').hidden = !claude;
+    if (claude) checkClaude();
   }
+  function checkClaude() {
+    $('claudeStatus').textContent = 'Checking Claude Code…';
+    $('claudeStatus').className = 'status';
+    vscode.postMessage({ type: 'claudeStatus', path: $('claudePath').value });
+  }
+  $('claudeCheck').addEventListener('click', checkClaude);
+  $('claudePath').addEventListener('change', checkClaude);
+  $('claudeSignIn').addEventListener('click', function () { vscode.postMessage({ type: 'claudeSignIn', path: $('claudePath').value }); });
   function syncAutoRelease() {
     var on = $('autoTag').checked;
     $('autoRelease').disabled = !on;
@@ -594,6 +617,7 @@ function getHtml(cspSource) {
       keys: st.keys,
       models: st.models,
       baseUrl: $('baseUrl').value,
+      claudePath: $('claudePath').value,
       autoTag: $('autoTag').checked,
       autoRelease: $('autoRelease').checked,
       releaseTitle: $('releaseTitle').value,
@@ -642,6 +666,7 @@ function getHtml(cspSource) {
       });
       sel.value = st.current;
       $('baseUrl').value = msg.baseUrl || '';
+      $('claudePath').value = msg.claudePath || '';
       $('readmePath').value = msg.readmePath || 'README.md';
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
@@ -660,6 +685,10 @@ function getHtml(cspSource) {
       loadFields();
       showSettings(true);
       $('apiKey').focus();
+    }
+    if (msg.type === 'claudeStatus') {
+      $('claudeStatus').textContent = msg.text;
+      $('claudeStatus').className = 'status ' + (msg.ok ? 'ok' : 'err');
     }
     if (msg.type === 'readmePicked') { $('readmePath').value = msg.value || ''; }
     if (msg.type === 'settingsSaved') {

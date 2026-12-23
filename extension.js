@@ -8,6 +8,7 @@ const {
   , pushState, tagTarget, remoteHasTag, createAndPushTag, hasLocalChanges, headHash, commitFile, commitFiles, pushBranch, trackedFiles, readFileAt, changesSincePush
 } = require('./git');
 const { PROVIDERS, getProvider, generate } = require('./providers');
+const { findClaude, authStatus, AUTH_ENV } = require('./claudecode');
 const { createRelease } = require('./github');
 const { resolveTarget: resolveAzureTarget, uploadBlob, validContainerName } = require('./azure');
 
@@ -175,6 +176,7 @@ const LEGACY_MODEL_KEY = 'devAssist.model'; // pre-0.6 single model (Gemini)
 const PROVIDER_KEY = 'devAssist.provider';
 const MODELS_KEY = 'devAssist.models'; // { [providerId]: model }
 const CUSTOM_URL_KEY = 'devAssist.customBaseUrl';
+const CLAUDE_PATH_KEY = 'devAssist.claudePath'; // optional; empty = find Claude Code automatically
 const AUTOTAG_KEY = 'devAssist.autoTag';
 const AUTORELEASE_KEY = 'devAssist.autoRelease';
 const RELEASE_TITLE_KEY = 'devAssist.releaseTitle'; // 'version' | 'commit'
@@ -192,7 +194,6 @@ const presetKey = (id) => String(id || '').toLowerCase().replace(/[^a-z0-9.]/g, 
 const isPreset = (id, name) => presetKey(id) === presetKey(name);
 const README_PRESET = 'UpdateReadMe.txt'; // gets the current README.md + the diff, returns EDIT blocks that DevAssist applies to README.md
 const CREATE_README_PRESET = 'CreateReadMe.txt'; // gets the whole project, returns a new README
-const CHECK_README_PRESET = 'CheckReadMe.txt'; // gets the README + the whole project, returns an audit report
 const README_PATH_KEY = 'devAssist.readmePath'; // per workspace; relative to the repo root (or absolute)
 const README_DEFAULT_PATH = 'README.md';
 const README_TEMPERATURE = 0.2; // keep README rewrites close to the original
@@ -328,7 +329,7 @@ function getAutomation(context) {
   };
 }
 
-// The README that UpdateReadMe, CheckReadMe and CreateReadMe work on. Stored per workspace.
+// The README that UpdateReadMe and CreateReadMe work on. Stored per workspace.
 function getReadmePath(context) {
   const v = String(context.workspaceState.get(README_PATH_KEY, '') || '').trim();
   return v || README_DEFAULT_PATH;
@@ -390,6 +391,37 @@ function gitStatusText(state) {
   if (!state) return { inRepo: false, text: 'Checking for a git repository…' };
   if (!state.inRepo) return { inRepo: false, text: 'Not a git repository — "git diff" attachments are unavailable.' };
   return { inRepo: true, text: `Git repository · ${state.branch || '(no branch)'} · ${changesSummary(state)}` };
+}
+
+/* ----------------------------- Claude Code ----------------------------- */
+function claudeExecutable(configured) {
+  const ext = vscode.extensions.getExtension('anthropic.claude-code');
+  return findClaude(configured, ext ? ext.extensionPath : '');
+}
+
+// { exe, ok, text } describing whether Claude Code is installed and signed in.
+async function claudeStatus(configured) {
+  const exe = claudeExecutable(configured);
+  if (!exe) {
+    return { exe, ok: false, text: String(configured || '').trim() ? 'There is no file at that path.' : 'Claude Code was not found. Install it, or enter its path below.' };
+  }
+  try {
+    const s = await authStatus(exe);
+    if (!s.loggedIn) return { exe, ok: false, text: 'Not signed in to Claude Code.' };
+    const how = s.subscriptionType ? `${s.subscriptionType} subscription` : s.authMethod;
+    return { exe, ok: true, text: `Signed in${how ? ` (${how})` : ''}.` };
+  } catch (err) {
+    return { exe, ok: false, text: `Could not check the sign-in: ${err.message}` };
+  }
+}
+
+// Claude Code's own sign-in, in a terminal. DevAssist never sees the credentials.
+function claudeSignIn(configured) {
+  const exe = claudeExecutable(configured);
+  if (!exe) return vscode.window.showWarningMessage('DevAssist: Claude Code was not found. Set its path in Settings.');
+  const env = {};
+  for (const name of AUTH_ENV) env[name] = null; // null removes the variable from the terminal
+  vscode.window.createTerminal({ name: 'Claude sign-in', shellPath: exe, shellArgs: ['auth', 'login'], env }).show();
 }
 
 /* ------------------------------ Prompting ------------------------------ */
@@ -674,12 +706,6 @@ function buildPrompt(presetText, ctx) {
   if (ctx.previous) meta.push(`Previous: ${ctx.previous}`);
   if (ctx.repo) meta.push(`Repo: ${ctx.repo}`);
   let tail = '';
-  if (ctx.checkReadme) {
-    // README audit: README first, then the whole project last (the order CheckReadMe.txt describes).
-    tail += '\n\n## Current README.md\n' + ctx.readme.replace(/\s+$/, '');
-    tail += '\n\n## Project files\n' + ctx.project;
-    return meta.join('\n') + '\n\n' + body + tail;
-  }
   if (ctx.project) tail += '\n\n## Project files\n' + ctx.project;
   if (ctx.readme && ctx.diff !== undefined) {
     // README update: diff first, README LAST, then a closing instruction, so the model's final
@@ -828,9 +854,21 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
     return vscode.window.showWarningMessage('DevAssist: the version override must look like 1.2.3 or 1.2.3-beta.1.');
   }
   const ai = resolvePresetAi(context, preset);
-  const apiKey = await context.secrets.get(apiKeySecret(ai.provider));
-  if (!apiKey || !ai.model) {
-    const what = !apiKey ? `an API key for ${ai.providerLabel}` : `a model for ${ai.providerLabel}`;
+  const usesClaude = getProvider(ai.provider).type === 'claude-code';
+  const apiKey = usesClaude ? '' : await context.secrets.get(apiKeySecret(ai.provider));
+  let claudePath = '';
+  if (usesClaude) {
+    const status = await claudeStatus(context.globalState.get(CLAUDE_PATH_KEY, ''));
+    if (!status.ok) {
+      const pick = await vscode.window.showWarningMessage(`DevAssist: ${status.text}`, ...(status.exe ? ['Sign in', 'Open Settings'] : ['Open Settings']));
+      if (pick === 'Sign in') claudeSignIn(context.globalState.get(CLAUDE_PATH_KEY, ''));
+      else if (pick) vscode.commands.executeCommand('devAssist.openSettings');
+      return;
+    }
+    claudePath = status.exe;
+  }
+  if ((!usesClaude && !apiKey) || !ai.model) {
+    const what = !usesClaude && !apiKey ? `an API key for ${ai.providerLabel}` : `a model for ${ai.providerLabel}`;
     const pick = await vscode.window.showWarningMessage(`DevAssist: set ${what} first.`, 'Open Settings');
     if (pick) vscode.commands.executeCommand('devAssist.openSettings');
     return;
@@ -839,7 +877,6 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
   const presetText = fs.readFileSync(path.join(presetsDir, preset.id), 'utf8');
   const isCreateReadme = isPreset(preset.id, CREATE_README_PRESET);
   const isUpdateReadme = isPreset(preset.id, README_PRESET);
-  const isCheckReadme = isPreset(preset.id, CHECK_README_PRESET);
   const attachment = presetAttachment(context, preset); // allowed choices and the default come from the preset's JSON
   const useDiff = attachment === 'diff' || attachment === ATTACH_BOTH;
   const useProject = attachment === 'project' || attachment === ATTACH_BOTH;
@@ -893,10 +930,9 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
     if (!proj.count) return vscode.window.showWarningMessage('DevAssist: no readable tracked files were found to send.');
     ctx = ctx || { version: override || (await versionFor(root, UNCOMMITTED, [])), repo: await githubRepo(root) };
     ctx.project = proj.text;
-    if (isCheckReadme || isUpdateReadme) {
+    if (isUpdateReadme) {
       try {
         ctx.readme = fs.readFileSync(readmeTarget.abs, 'utf8');
-        ctx.checkReadme = isCheckReadme;
       } catch {
         return vscode.window.showWarningMessage(`DevAssist: no README was found at "${readmeTarget.rel}" to use. Run the CreateReadMe preset first, or change the README location in Settings.`);
       }
@@ -910,7 +946,7 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
   try {
     output = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: `DevAssist: running "${preset.title}" on ${model} (${ai.providerLabel})…`, cancellable: true },
-      (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, model, prompt, token, temperature: isUpdateReadme || isCheckReadme ? README_TEMPERATURE : undefined })
+      (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, claudePath, model, prompt, token, temperature: isUpdateReadme ? README_TEMPERATURE : undefined })
     );
   } catch (err) {
     vscode.window.showErrorMessage(`DevAssist: ${err.message}`);
@@ -921,7 +957,6 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
     const base = root || workspaceDir();
     return saveCreatedReadme(base ? resolveReadme(context, base).abs : '', output);
   }
-  if (isCheckReadme) return openUntitled(output, 'markdown'); // report only; the README is not touched
 
   if (isUpdateReadme && ctx && ctx.readme !== undefined) {
     const hints = readmeHints(ctx.readme, ctx.diff || '');
@@ -934,7 +969,7 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
       try {
         output = await vscode.window.withProgress(
           { location: vscode.ProgressLocation.Notification, title: `DevAssist: checking README hints on ${model}…`, cancellable: true },
-          (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, model, prompt: retry, token, temperature: README_TEMPERATURE })
+          (_p, token) => generate({ provider: ai.provider, baseUrl: ai.baseUrl, apiKey, claudePath, model, prompt: retry, token, temperature: README_TEMPERATURE })
         );
         log(`UpdateReadMe retry reply starts: ${JSON.stringify(output.slice(0, 120))}`);
       } catch (err) {
@@ -1364,6 +1399,7 @@ class SidebarProvider {
       keys,
       models: g.get(MODELS_KEY, {}),
       baseUrl: g.get(CUSTOM_URL_KEY, ''),
+      claudePath: g.get(CLAUDE_PATH_KEY, ''),
       readmePath: getReadmePath(this.context),
       ...getAutomation(this.context),
       azure: { ...getAzureSettings(this.context), connectionString: (await this.context.secrets.get(AZURE_CONNECTION_SECRET)) || '' }
@@ -1455,6 +1491,14 @@ class SidebarProvider {
           this.refreshGit();
           break;
         }
+        case 'claudeStatus': {
+          const status = await claudeStatus(msg.path);
+          this.view.webview.postMessage({ type: 'claudeStatus', ok: status.ok, text: status.text });
+          break;
+        }
+        case 'claudeSignIn':
+          claudeSignIn(msg.path);
+          break;
         case 'browseReadme': {
           const base = (await findRepoRoot(workspaceDir())) || workspaceDir();
           const uris = await vscode.window.showOpenDialog({
@@ -1482,6 +1526,7 @@ class SidebarProvider {
           await g.update(PROVIDER_KEY, getProvider(msg.provider).id);
           await g.update(MODELS_KEY, models);
           await g.update(CUSTOM_URL_KEY, String(msg.baseUrl || '').trim());
+          await g.update(CLAUDE_PATH_KEY, String(msg.claudePath || '').trim());
           await g.update(AUTOTAG_KEY, !!msg.autoTag);
           await g.update(AUTORELEASE_KEY, !!msg.autoTag && !!msg.autoRelease);
           await g.update(RELEASE_TITLE_KEY, RELEASE_TITLES.includes(msg.releaseTitle) ? msg.releaseTitle : 'version');

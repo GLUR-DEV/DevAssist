@@ -1,10 +1,13 @@
 const https = require('https');
 const gemini = require('./gemini');
+const claudeCode = require('./claudecode');
 
-// Providers offered in Settings. Everything except Gemini speaks the OpenAI chat-completions API.
+// Providers offered in Settings. Claude Code runs the local CLI (no API key); Gemini has its own API;
+// everything else speaks the OpenAI chat-completions API.
 // Default model names change over time; users can override them per provider.
 const PROVIDERS = [
   { id: 'gemini', label: 'Google Gemini', type: 'gemini', defaultModel: 'gemini-3.5-flash-lite' },
+  { id: 'claude-code', label: 'Claude Code (your subscription)', type: 'claude-code', defaultModel: 'haiku' },
   { id: 'openrouter', label: 'OpenRouter', type: 'openai', baseUrl: 'https://openrouter.ai/api/v1', defaultModel: 'qwen/qwen3-coder:free' },
   { id: 'groq', label: 'Groq', type: 'openai', baseUrl: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile' },
   { id: 'mistral', label: 'Mistral', type: 'openai', baseUrl: 'https://api.mistral.ai/v1', defaultModel: 'codestral-latest' },
@@ -70,8 +73,9 @@ function openaiChat({ baseUrl, apiKey, model, prompt, token, temperature }) {
   });
 }
 
-function generate({ provider, baseUrl, apiKey, model, prompt, token, temperature }) {
+function generate({ provider, baseUrl, apiKey, model, prompt, token, temperature, claudePath }) {
   const p = getProvider(provider);
+  if (p.type === 'claude-code') return claudeCode.generate({ claudePath, model, prompt, token });
   if (p.type === 'gemini') return gemini.generate({ apiKey, model, prompt, token, temperature });
   const url = p.id === 'custom' ? baseUrl : p.baseUrl;
   if (!url) return Promise.reject(new Error('Set a base URL for the custom provider in Settings.'));
