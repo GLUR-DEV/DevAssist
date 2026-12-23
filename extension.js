@@ -6,6 +6,7 @@ const { getHtml } = require('./webview');
 const {
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
   , pushState, tagTarget, remoteHasTag, createAndPushTag, hasLocalChanges, headHash, commitFile, commitFiles, pushBranch, trackedFiles, readFileAt, changesSincePush
+  , findRepos, diffRange
 } = require('./git');
 const { PROVIDERS, getProvider, generate } = require('./providers');
 const { findClaude, authStatus, AUTH_ENV } = require('./claudecode');
@@ -358,14 +359,33 @@ function workspaceDir() {
   return f && f.length ? f[0].uri.fsPath : null;
 }
 
+/* ---------------------------- Repositories ----------------------------- */
+const REPO_KEY = 'devAssist.repo'; // per workspace: root of the repository picked in the sidebar
+let repoScan; // cached: scanning nested folders on every file save would be wasteful
+
+function workspaceRepos(rescan) {
+  if (rescan || !repoScan) repoScan = findRepos((vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath));
+  return repoScan;
+}
+
+// The repository everything works on: the sidebar's choice, else the first one found. null when none.
+async function activeRepo(context) {
+  const repos = await workspaceRepos();
+  const chosen = context.workspaceState.get(REPO_KEY, '');
+  const hit = repos.find((r) => r.root === chosen) || repos[0];
+  return hit ? hit.root : null;
+}
+
 /* ------------------------------ Git state ------------------------------ */
-// Repo detection + commit list for the sidebar dropdown.
-async function readGitState() {
-  const root = await findRepoRoot(workspaceDir());
-  if (!root) return { inRepo: false, commits: [] };
+// Repo list + commit list for the sidebar dropdowns.
+async function readGitState(context) {
+  const repos = await workspaceRepos();
+  const root = await activeRepo(context);
+  if (!root) return { inRepo: false, commits: [], repos };
   return {
     inRepo: true,
     root,
+    repos,
     branch: await currentBranch(root),
     commits: await listCommits(root),
     changes: await changesSincePush(root)
@@ -699,7 +719,7 @@ function buildPrompt(presetText, ctx) {
 
   const meta = [];
   if (ctx.version) meta.push(`Version: ${ctx.version}`);
-  meta.push(`Date: ${localDate()}`);
+  meta.push(`Date: ${ctx.date || localDate()}`);
   if (ctx.previous) meta.push(`Previous: ${ctx.previous}`);
   if (ctx.repo) meta.push(`Repo: ${ctx.repo}`);
   let tail = '';
@@ -845,11 +865,8 @@ async function saveCreatedReadme(target, output) {
   vscode.window.showInformationMessage(`DevAssist: ${previous === null ? 'created' : 'replaced'} ${path.basename(target)}.`);
 }
 
-async function runPreset(context, presetsDir, preset, selection, versionOverride) {
-  const override = normalizeVersion(versionOverride);
-  if (override === null) {
-    return vscode.window.showWarningMessage('DevAssist: the version override must look like 1.2.3 or 1.2.3-beta.1.');
-  }
+// The provider settings generate() needs for a preset, or null (after telling the person what is missing).
+async function readyAi(context, preset) {
   const ai = resolvePresetAi(context, preset);
   const usesClaude = getProvider(ai.provider).type === 'claude-code';
   const apiKey = usesClaude ? '' : await context.secrets.get(apiKeySecret(ai.provider));
@@ -860,7 +877,7 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
       const pick = await vscode.window.showWarningMessage(`DevAssist: ${status.text}`, ...(status.exe ? ['Sign in', 'Open Settings'] : ['Open Settings']));
       if (pick === 'Sign in') claudeSignIn(context.globalState.get(CLAUDE_PATH_KEY, ''));
       else if (pick) vscode.commands.executeCommand('devAssist.openSettings');
-      return;
+      return null;
     }
     claudePath = status.exe;
   }
@@ -868,9 +885,19 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
     const what = !usesClaude && !apiKey ? `an API key for ${ai.providerLabel}` : `a model for ${ai.providerLabel}`;
     const pick = await vscode.window.showWarningMessage(`DevAssist: set ${what} first.`, 'Open Settings');
     if (pick) vscode.commands.executeCommand('devAssist.openSettings');
-    return;
+    return null;
   }
-  const model = ai.model;
+  return { ...ai, apiKey, claudePath };
+}
+
+async function runPreset(context, presetsDir, preset, selection, versionOverride, root) {
+  const override = normalizeVersion(versionOverride);
+  if (override === null) {
+    return vscode.window.showWarningMessage('DevAssist: the version override must look like 1.2.3 or 1.2.3-beta.1.');
+  }
+  const ai = await readyAi(context, preset);
+  if (!ai) return;
+  const { apiKey, claudePath, model } = ai;
   const presetText = fs.readFileSync(path.join(presetsDir, preset.id), 'utf8');
   const isCreateReadme = isPreset(preset.id, CREATE_README_PRESET);
   const isUpdateReadme = isPreset(preset.id, README_PRESET);
@@ -880,7 +907,6 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
   const isRelease = isPreset(preset.id, RELEASE_PRESET);
 
   let ctx = null;
-  let root = await findRepoRoot(workspaceDir());
   if (useDiff) {
     if (!root) return vscode.window.showWarningMessage(`DevAssist: "${preset.title}" attaches a git diff, but this folder is not a git repository.`);
     selection = selection || UNCOMMITTED;
@@ -1014,6 +1040,147 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
   await uploadOutputs(context, written);
 }
 
+/* ------------------------ Logs for all versions ------------------------ */
+const BULK_DIFF_MAX = 2 * 1024 * 1024; // diff characters sent per version
+const BULK_MAX_FAILURES = 3; // in a row, e.g. a usage limit: stop instead of failing every version
+const BULK_KINDS = { changelog: ['CHANGELOG'], release: ['RELEASE_NOTES'], both: ['CHANGELOG', 'RELEASE_NOTES'] };
+const BULK_LABELS = { changelog: 'changelogs', release: 'release logs', both: 'changelogs and release logs' };
+const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml)$|\.lock$/;
+
+// Commits grouped by version, oldest version first: [{ version, commits: [newest … oldest], indexes }].
+async function versionGroups(root, commits) {
+  const groups = new Map();
+  let unversioned = 0;
+  for (let i = 0; i < commits.length; i++) {
+    const version = await versionFor(root, commits[i].hash, commits);
+    if (!version) { unversioned++; continue; }
+    if (!groups.has(version)) groups.set(version, { version, commits: [], indexes: [] });
+    groups.get(version).commits.push(commits[i]);
+    groups.get(version).indexes.push(i);
+  }
+  return { groups: [...groups.values()].reverse(), unversioned };
+}
+
+// One diff for a version: the net change when its commits are consecutive, else each commit's diff in order.
+// Lockfiles are left out.
+async function versionDiff(root, group) {
+  const n = group.commits.length;
+  const consecutive = group.indexes[n - 1] - group.indexes[0] === n - 1;
+  let diff = consecutive ? await diffRange(root, group.commits[n - 1].hash, group.commits[0].hash) : null;
+  if (diff === null) {
+    const parts = [];
+    for (const c of group.commits.slice().reverse()) parts.push(await diffFor(root, c.hash));
+    diff = parts.filter(Boolean).join('\n');
+  }
+  diff = diff.split(/^(?=diff --git )/m)
+    .filter((s) => { const h = /^diff --git a\/(.+?) b\//.exec(s); return !(h && LOCKFILE.test(h[1])); })
+    .join('').trim();
+  return diff.length > BULK_DIFF_MAX ? diff.slice(0, BULK_DIFF_MAX) + '\n(The rest of this diff was left out because it is very large.)' : diff;
+}
+
+// Regenerates the changelog and/or release notes of every version in the repository's history, using the
+// Change&ReleaseLog preset's prompt, provider and model. Writes to <repo>/output/v<version>/ only:
+// nothing is committed, tagged or released.
+async function generateAllLogs(context, presetsDir, root, kind) {
+  const wanted = BULK_KINDS[kind];
+  if (!wanted) return;
+  if (!root) return vscode.window.showWarningMessage('DevAssist: no git repository was found in this workspace.');
+  const preset = listPresets(presetsDir).find((p) => isPreset(p.id, RELEASE_PRESET));
+  if (!preset) return vscode.window.showErrorMessage('DevAssist: the Change&ReleaseLog preset is missing.');
+  const ai = await readyAi(context, preset);
+  if (!ai) return;
+
+  let groups, unversioned;
+  try {
+    ({ groups, unversioned } = await versionGroups(root, await listCommits(root)));
+  } catch (err) {
+    return vscode.window.showErrorMessage(`DevAssist: could not read the history — ${err.message}`);
+  }
+  if (!groups.length) return vscode.window.showWarningMessage('DevAssist: no commit has a version (in its message or package.json).');
+
+  const dirFor = (v) => path.join(root, 'output', 'v' + v.replace(/[^0-9A-Za-z.+_-]/g, '_'));
+  // Files saved before v0.8.3 have no version in their name; they count as existing too.
+  const has = (v, base) => [versionedName(`${base}.md`, v), `${base}.md`].some((n) => fs.existsSync(path.join(dirFor(v), n)));
+  const jobs = groups.map((g, i) => ({ ...g, previous: i ? groups[i - 1].version : '' }));
+  let todo = jobs;
+  const existing = jobs.filter((j) => wanted.some((b) => has(j.version, b)));
+  if (existing.length) {
+    const pick = await vscode.window.showWarningMessage(
+      `DevAssist: ${existing.length} of ${jobs.length} version(s) already have ${BULK_LABELS[kind]} in output/.`,
+      { modal: true, detail: 'Skip existing only writes files that are missing. Overwrite all replaces them.' },
+      'Skip existing', 'Overwrite all'
+    );
+    if (!pick) return;
+    if (pick === 'Skip existing') todo = jobs.filter((j) => wanted.some((b) => !has(j.version, b)));
+    else existing.length = 0;
+  }
+  if (!todo.length) return vscode.window.showInformationMessage('DevAssist: every version already has these files.');
+  const skipExisting = existing.length > 0;
+
+  const note = unversioned ? ` ${unversioned} commit(s) without a version are left out.` : '';
+  const go = await vscode.window.showWarningMessage(
+    `DevAssist: generate ${BULK_LABELS[kind]} for ${todo.length} version(s) of ${path.basename(root)}?`,
+    { modal: true, detail: `Sends ${todo.length} request(s) to ${ai.model} (${ai.providerLabel}).${note}` },
+    'Generate'
+  );
+  if (go !== 'Generate') return;
+  let upload = false;
+  if (getAzureSettings(context).send !== 'off') {
+    const pick = await vscode.window.showWarningMessage(
+      'DevAssist: also upload the generated files to Azure?', { modal: true }, 'Upload', "Don't upload"
+    );
+    if (!pick) return;
+    upload = pick === 'Upload';
+  }
+
+  const presetText = fs.readFileSync(path.join(presetsDir, preset.id), 'utf8');
+  const repo = await githubRepo(root);
+  const written = [];
+  const failed = [];
+  let cancelled = false;
+  let stopped = false;
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: `DevAssist: generating ${BULK_LABELS[kind]}`, cancellable: true },
+    async (progress, token) => {
+      let inARow = 0;
+      for (let i = 0; i < todo.length; i++) {
+        if (token.isCancellationRequested) break;
+        const job = todo[i];
+        progress.report({ message: `v${job.version} (${i + 1} of ${todo.length})`, increment: i ? 100 / todo.length : 0 });
+        try {
+          const diff = await versionDiff(root, job);
+          if (!diff) throw new Error('no changes to describe');
+          const prompt = buildPrompt(presetText, { diff, version: job.version, date: job.commits[0].date, previous: job.previous, repo });
+          const output = await generate({ ...ai, prompt, token });
+          const files = splitFiles(output);
+          fs.mkdirSync(dirFor(job.version), { recursive: true });
+          for (const base of wanted) {
+            if (skipExisting && has(job.version, base)) continue;
+            const file = files.find((f) => f.name.toUpperCase() === `${base}.MD`);
+            if (!file) throw new Error(`the model did not return ${base}.md`);
+            const p = path.join(dirFor(job.version), versionedName(`${base}.md`, job.version));
+            fs.writeFileSync(p, file.content, 'utf8');
+            written.push(p);
+          }
+          inARow = 0;
+        } catch (err) {
+          if (token.isCancellationRequested) break;
+          log(`All versions: v${job.version} failed: ${err.message}`);
+          failed.push(`v${job.version} (${err.message})`);
+          if (++inARow >= BULK_MAX_FAILURES) { stopped = true; break; }
+        }
+      }
+      cancelled = token.isCancellationRequested;
+    }
+  );
+
+  const summary = `DevAssist: wrote ${written.length} file(s) to output/.${cancelled ? ' Cancelled.' : ''}`;
+  if (failed.length) {
+    vscode.window.showWarningMessage(`${summary} ${failed.length} version(s) failed${stopped ? ', so the run was stopped' : ''}: ${failed[failed.length - 1]}. See View > Output > DevAssist.`);
+  } else vscode.window.showInformationMessage(summary);
+  if (upload && written.length && !cancelled) await uploadOutputs(context, written);
+}
+
 /* -------------------------------- Azure -------------------------------- */
 // VS Code's built-in Microsoft sign-in. Returns undefined when `options` don't allow prompting and
 // there is no session yet.
@@ -1127,10 +1294,16 @@ class AutoRelease {
       log('Automation is off (Autotag is not ticked), so nothing is being watched.');
       return;
     }
-    const root = await findRepoRoot(workspaceDir());
+    const root = await activeRepo(this.context);
     if (!root) {
-      log('Autotag is on, but the workspace is not a git repository, so nothing is being watched.');
+      log('Autotag is on, but the workspace has no git repository, so nothing is being watched.');
       return;
+    }
+    // After switching repositories, only commits pushed from now on are tagged: picking a repository in
+    // the sidebar must never tag or release what is already there.
+    if (this.root && this.root !== root) {
+      const st = await pushState(root);
+      if (st && st.pushed) this.handled.add(st.hash);
     }
     this.root = root;
     log(`Watching ${root} — autotag: on, auto releaselog: ${auto.autoRelease ? 'on' : 'off'} (title: ${auto.releaseTitle}).`);
@@ -1371,11 +1544,13 @@ class SidebarProvider {
     this.watchedRoot = undefined;
     this.lastGitLog = '';
     this.onSettingsSaved = () => {};
+    this.onRepoChanged = () => {};
+    this.bulkRunning = false;
   }
 
   // Re-reads repo detection and the commit list, then updates the sidebar.
   async refreshGit() {
-    this.gitState = await readGitState();
+    this.gitState = await readGitState(this.context);
     const line = this.gitState && this.gitState.inRepo
       ? `Sidebar git state: ${this.gitState.root} · ${this.gitState.branch || '(no branch)'} · ${changesSummary(this.gitState)} (${this.gitState.commits.length} commit(s) in history).`
       : 'Sidebar git state: not a git repository.';
@@ -1450,8 +1625,29 @@ class SidebarProvider {
           await this.context.globalState.update(VERSION_OVERRIDE_KEY, String(msg.value || '').trim());
           break;
         case 'refreshGit':
+          await workspaceRepos(true);
           await this.refreshGit();
+          this.onRepoChanged();
           break;
+        case 'setRepo':
+          if (!(await workspaceRepos()).some((r) => r.root === msg.root)) return;
+          await this.context.workspaceState.update(REPO_KEY, msg.root);
+          await this.refreshGit();
+          this.onRepoChanged();
+          break;
+        case 'generateAll': {
+          if (this.bulkRunning) {
+            vscode.window.showWarningMessage('DevAssist: logs are already being generated.');
+            return;
+          }
+          this.bulkRunning = true;
+          try {
+            await generateAllLogs(this.context, this.presetsDir, await activeRepo(this.context), String(msg.kind || ''));
+          } finally {
+            this.bulkRunning = false;
+          }
+          break;
+        }
         case 'setPresetModel': {
           if (!listPresets(this.presetsDir).some((p) => p.id === msg.id)) return;
           const provider = PROVIDERS.some((p) => p.id === msg.provider) ? msg.provider : '';
@@ -1515,7 +1711,7 @@ class SidebarProvider {
         }
         case 'runPreset': {
           const preset = listPresets(this.presetsDir).find((p) => p.id === msg.id);
-          if (preset) await runPreset(this.context, this.presetsDir, preset, String(msg.commit || UNCOMMITTED), String(msg.version || ''));
+          if (preset) await runPreset(this.context, this.presetsDir, preset, String(msg.commit || UNCOMMITTED), String(msg.version || ''), await activeRepo(this.context));
           this.refreshGit();
           break;
         }
@@ -1566,7 +1762,7 @@ class SidebarProvider {
           break;
         }
         case 'browseReadme': {
-          const base = (await findRepoRoot(workspaceDir())) || workspaceDir();
+          const base = (await activeRepo(this.context)) || workspaceDir();
           const uris = await vscode.window.showOpenDialog({
             canSelectMany: false,
             canSelectFiles: true,
@@ -1603,7 +1799,7 @@ class SidebarProvider {
           await g.update(AZURE_TENANT_KEY, String(az.tenantId || '').trim());
           await g.update(AZURE_OVERWRITE_KEY, !!az.overwrite);
           if (az.accountUrl && az.container) await this.context.secrets.delete(LEGACY_AZURE_SECRET);
-          const base = await findRepoRoot(workspaceDir()) || workspaceDir();
+          const base = (await activeRepo(this.context)) || workspaceDir();
           await this.context.workspaceState.update(README_PATH_KEY, normalizeReadmePath(msg.readmePath, base));
           log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, release title: ${msg.releaseTitle}, Azure upload: ${AZURE_SENDS.includes((msg.azure || {}).send) ? msg.azure.send : 'off'}.`);
           this.onSettingsSaved();
@@ -1637,6 +1833,8 @@ class SidebarProvider {
       providers: PROVIDERS.map((p) => ({ id: p.id, label: p.label, defaultModel: p.defaultModel })),
       git: {
         ...gitStatusText(this.gitState),
+        repos: this.gitState ? this.gitState.repos : [],
+        root: (this.gitState && this.gitState.root) || '',
         commits: this.gitState ? this.gitState.commits.map((c) => ({ hash: c.hash, label: `${c.short} ${c.subject}` })) : []
       }
     });
@@ -1653,6 +1851,7 @@ function activate(context) {
   migrateSettings(context);
   const release = new AutoRelease(context);
   sidebar.onSettingsSaved = () => release.start();
+  sidebar.onRepoChanged = () => { if (release.root !== sidebar.gitState.root) release.start(); };
   release.start();
   context.subscriptions.push(release, { dispose: () => sidebar.unwatchGit() });
 
@@ -1662,6 +1861,7 @@ function activate(context) {
     vscode.commands.registerCommand('devAssist.openSettings', () => sidebar.openSettings()),
 
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      workspaceRepos(true);
       sidebar.refreshGit();
       release.start();
     }),

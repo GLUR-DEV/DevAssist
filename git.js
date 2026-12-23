@@ -26,6 +26,48 @@ async function findRepoRoot(dir) {
   }
 }
 
+// Every git repository in the workspace: the one each folder belongs to, plus repositories nested up to
+// `depth` levels inside it. Returns [{ root, name }]; hidden, node_modules and output folders are skipped.
+async function findRepos(folders, depth = 3) {
+  const repos = new Map();
+  for (const folder of folders) {
+    const add = (dir) => {
+      const root = path.resolve(dir);
+      const key = process.platform === 'win32' ? root.toLowerCase() : root;
+      const name = path.relative(path.dirname(folder), root).split(path.sep).join('/');
+      if (!repos.has(key)) repos.set(key, { root, name: !name || name.startsWith('..') ? path.basename(root) : name });
+    };
+    const top = await findRepoRoot(folder);
+    if (top) add(top);
+    const walk = async (dir, level) => {
+      let entries;
+      try {
+        entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      if (level > 0 && entries.some((e) => e.name === '.git')) add(dir);
+      if (level >= depth) return;
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith('.') || e.name === 'node_modules' || e.name === 'output') continue;
+        await walk(path.join(dir, e.name), level + 1);
+      }
+    };
+    await walk(folder, 0);
+  }
+  return [...repos.values()];
+}
+
+// Net change from the parent of `oldest` to `newest`. Returns null when `oldest` has no parent.
+async function diffRange(root, oldest, newest) {
+  try {
+    await git(root, ['rev-parse', '--verify', '--quiet', `${oldest}^`]);
+  } catch {
+    return null;
+  }
+  return (await git(root, ['diff', '--no-color', `${oldest}^`, newest])).trim();
+}
+
 async function currentBranch(root) {
   try {
     return (await git(root, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
@@ -34,11 +76,11 @@ async function currentBranch(root) {
   }
 }
 
-// All commits reachable from HEAD, newest first: [{ hash, short, subject }].
+// All commits reachable from HEAD, newest first: [{ hash, short, subject, date }].
 async function listCommits(root) {
   let out;
   try {
-    out = await git(root, ['log', '--no-color', '--format=%H%x1f%h%x1f%s%x1e']);
+    out = await git(root, ['log', '--no-color', '--date=short', '--format=%H%x1f%h%x1f%s%x1f%ad%x1e']);
   } catch {
     return []; // no commits yet
   }
@@ -47,8 +89,8 @@ async function listCommits(root) {
     .map((r) => r.trim())
     .filter(Boolean)
     .map((r) => {
-      const [hash, short, subject] = r.split('\x1f');
-      return { hash, short, subject: subject || '' };
+      const [hash, short, subject, date] = r.split('\x1f');
+      return { hash, short, subject: subject || '', date: date || '' };
     });
 }
 
@@ -273,7 +315,7 @@ async function changesSincePush(root) {
 }
 
 module.exports = {
-  changesSincePush, commitFiles, trackedFiles, readFileAt, hasLocalChanges, headHash, commitFile, pushBranch,
+  findRepos, diffRange, changesSincePush, commitFiles, trackedFiles, readFileAt, hasLocalChanges, headHash, commitFile, pushBranch,
   pushState, tagTarget, remoteHasTag, createAndPushTag,
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
 };

@@ -245,6 +245,10 @@ function getHtml(cspSource) {
     <div id="status" class="status"></div>
   </div>
 
+  <div id="repoRow" class="commitpick" hidden>
+    <label for="repo">Repository</label>
+    <select id="repo"></select>
+  </div>
   <div id="gitstatus" class="gitstatus"><span class="dot"></span><span id="gittext">Checking for a git repository…</span></div>
   <div class="commitpick">
     <label for="commit">Git diff from</label>
@@ -255,6 +259,16 @@ function getHtml(cspSource) {
     <label for="versionOverride">Version override <span class="hint">(optional)</span></label>
     <input id="versionOverride" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. 0.8.3" />
     <span class="hint">Used instead of the version found in the commit or package.json, and instead of the version prompt. Leave empty to detect it.</span>
+    <label for="allKind">Logs for all versions</label>
+    <div class="row">
+      <select id="allKind">
+        <option value="both">Changelogs and release logs</option>
+        <option value="changelog">Changelogs</option>
+        <option value="release">Release logs</option>
+      </select>
+      <button id="generateAll" class="secondary" type="button" style="flex:none">Generate all</button>
+    </div>
+    <span class="hint">Regenerates output/vX.Y.Z/ for every version in this repository's history. You confirm before anything is sent.</span>
   </div>
 
   <div class="section-head"><span>Saved</span><span id="count" class="count">0</span></div>
@@ -348,6 +362,26 @@ function getHtml(cspSource) {
   var attachments = {};
   var presetModels = {};
   var presetDefaults = {};
+
+  function renderRepos(git) {
+    var sel = $('repo');
+    sel.textContent = '';
+    (git.repos || []).forEach(function (r) {
+      var o = document.createElement('option');
+      o.value = r.root;
+      o.textContent = r.name;
+      o.title = r.root;
+      sel.appendChild(o);
+    });
+    sel.value = git.root || '';
+    $('repoRow').hidden = (git.repos || []).length < 2;
+    $('generateAll').disabled = !git.inRepo;
+  }
+  $('repo').addEventListener('change', function () {
+    $('commit').value = 'uncommitted';
+    vscode.postMessage({ type: 'setRepo', root: $('repo').value });
+  });
+  $('generateAll').addEventListener('click', function () { vscode.postMessage({ type: 'generateAll', kind: $('allKind').value }); });
 
   function renderCommits(git) {
     var sel = $('commit');
@@ -691,6 +725,7 @@ function getHtml(cspSource) {
       if (msg.git) {
         $('gittext').textContent = msg.git.text;
         $('gitstatus').className = 'gitstatus' + (msg.git.inRepo ? ' repo' : '');
+        renderRepos(msg.git);
         renderCommits(msg.git);
       }
     }

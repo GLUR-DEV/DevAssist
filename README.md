@@ -6,6 +6,8 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 
 - **Presets**: click **Run** on `CommitMessage`, `Change&ReleaseLog`, `CreateReadme` or `UpdateReadme` to send its prompt, with a git diff or project files, to an AI provider.
 - **Choice of provider**: use Google Gemini, Claude Code, OpenRouter, Groq, Mistral, GitHub Models or a custom OpenAI-compatible endpoint.
+- **Logs for all versions**: generate changelogs, release notes or both for every version in the repository's history.
+- **Multiple repositories**: when the workspace holds more than one git repository, pick which one DevAssist works on.
 - **Saved text**: paste text or upload `.txt` files, then list, open, search and delete them.
 - **Git status**: the sidebar shows the branch and the files and lines changed since the last push.
 - **Autotag**: when enabled, a pushed commit is tagged `vX.Y.Z` and the tag is pushed.
@@ -54,6 +56,8 @@ The shipped presets name Claude Code, so changing the provider in Settings does 
 
 ### Run a preset
 
+DevAssist finds the repository each workspace folder belongs to, plus repositories nested up to three levels inside it. Hidden, `node_modules` and `output` folders are not searched. When more than one is found, choose one under **Repository** in the sidebar. The choice is saved per workspace and applies to presets, git status, autotag and releases.
+
 1. Under **Git diff from**, pick **Uncommitted changes** or a commit. Uncommitted changes cover tracked files only. A commit covers only that commit's changes.
 2. Optionally enter a **Version override** such as `1.2.3`.
 3. Pick the **Attachments** if the preset offers a choice.
@@ -76,6 +80,15 @@ The version comes from the override first. Otherwise a selected commit uses the 
 
 Run `Change&ReleaseLog`. If no version is found, you are asked for one. The files `CHANGELOG-vX-Y-Z.md` and `RELEASE_NOTES-vX-Y-Z.md` are saved to `output/vX.Y.Z/` and opened. They are then uploaded to Azure if you turned that on.
 
+To cover the whole history, choose **Changelogs and release logs**, **Changelogs** or **Release logs** under **Logs for all versions** in the sidebar and click **Generate all**:
+
+- It uses the `Change&ReleaseLog` prompt, provider and model, with one request per version.
+- Versions come from each commit's message or `package.json`. Commits without a version are left out, and the **Version override** is not used.
+- Lockfile changes are left out, and very large diffs are cut off at 2 MB per version.
+- If some versions already have the files, you choose **Skip existing** or **Overwrite all**. You confirm before anything is sent.
+- Files are saved to each version's `output/vX.Y.Z/` folder. Nothing is committed, tagged or released.
+- You can cancel the run. It stops after three failures in a row.
+
 ### Create or update a README
 
 `CreateReadme` writes to the README location and asks before replacing a file. If you decline, the result opens in a new tab.
@@ -90,7 +103,7 @@ Run `Change&ReleaseLog`. If no version is found, you are asked for one. The file
 
 ### Tag and release on push
 
-Turn on **Autotag** in Settings. DevAssist then checks the latest commit at startup, after saving settings and when git refs change. Once the commit matches its remote branch, DevAssist creates the tag `vX.Y.Z` and pushes it without asking.
+Turn on **Autotag** in Settings. DevAssist then checks the latest commit at startup, after saving settings and when git refs change. Once the commit matches its remote branch, DevAssist creates the tag `vX.Y.Z` and pushes it without asking. After you switch repositories, a commit that is already pushed is not tagged.
 
 The version comes from the **Version override**, then the commit message, then `package.json`. If none is found, you are asked. No new tag is pushed if the remote already has it or it exists locally on another commit.
 
@@ -106,7 +119,7 @@ With **Auto releaselog** also on, a new tag is followed by a published GitHub re
 
 Your account needs the Storage Blob Data Contributor role on the storage account. A new role can take a few minutes to apply.
 
-Uploads happen automatically after a preset saves matching files. A failed upload is retried once.
+Uploads happen automatically after a preset saves matching files. **Generate all** asks before the run whether to upload its files. A failed upload is retried once.
 
 ### Save and find text
 
