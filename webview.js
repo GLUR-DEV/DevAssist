@@ -191,23 +191,23 @@ function getHtml(cspSource) {
       <span class="hint">After Change&amp;ReleaseLog saves its files to output/, upload them to an Azure Blob Storage container. Blobs keep the file names (CHANGELOG-vX-Y-Z.md, RELEASE_NOTES-vX-Y-Z.md).</span>
     </label>
     <div id="azureFields" class="settings">
-      <label>Authentication
-        <select id="azureAuth">
-          <option value="connectionString">Connection string</option>
-          <option value="entra">Microsoft Entra ID (sign in)</option>
-        </select>
+      <div id="azureStatus" class="status"></div>
+      <button id="azureSignIn" class="secondary" type="button">Sign in with Microsoft</button>
+      <label>Storage account
+        <select id="azureAccount"></select>
       </label>
-      <label id="azureConnRow">Connection string
-        <input id="azureConn" type="password" autocomplete="off" spellcheck="false" placeholder="DefaultEndpointsProtocol=https;AccountName=...;AccountKey=..." />
-        <span class="hint">Stored in VS Code secrets. An account key or a SAS connection string both work.</span>
+      <label>Container
+        <div class="row">
+          <select id="azureContainer" style="flex:1;min-width:0"></select>
+          <button id="azureRefresh" class="ghost" type="button" title="Reload containers">↻</button>
+        </div>
       </label>
-      <label id="azureUrlRow">Storage account URL
-        <input id="azureUrl" type="text" spellcheck="false" placeholder="https://myaccount.blob.core.windows.net" />
-        <span class="hint">You sign in with Microsoft when the first upload runs. The account needs the Storage Blob Data Contributor role.</span>
-      </label>
-      <label>Container name
-        <input id="azureContainer" type="text" spellcheck="false" placeholder="releases" />
-        <span class="hint">3-63 characters: lower-case letters, digits and hyphens. The container must already exist.</span>
+      <label>New container <span class="hint">(optional)</span>
+        <div class="row">
+          <input id="azureNew" type="text" spellcheck="false" autocomplete="off" placeholder="releases" style="flex:1;min-width:0" />
+          <button id="azureCreate" class="secondary" type="button" style="flex:none">Create</button>
+        </div>
+        <span class="hint">Created in Azure straight away, as a private container.</span>
       </label>
       <label class="check"><input id="azureOverwrite" type="checkbox" /> Overwrite existing files
         <span class="hint">When off, a file that already exists in the container is skipped.</span>
@@ -578,29 +578,73 @@ function getHtml(cspSource) {
     st.current = $('provider').value;
     loadFields();
   });
+  // Azure: the chosen account and container are kept here so they survive while the lists load.
+  var az = { accounts: [], url: '', tenant: '', container: '' };
+  function fillSelect(sel, options, value, empty) {
+    sel.textContent = '';
+    [{ value: '', label: empty }].concat(options).forEach(function (x) {
+      var o = document.createElement('option');
+      o.value = x.value;
+      o.textContent = x.label;
+      sel.appendChild(o);
+    });
+    sel.value = value;
+  }
+  function shortAccount(url) { return url.replace('https://', '').split('.')[0]; }
+  function renderAccounts() {
+    var opts = az.accounts.map(function (a) { return { value: a.url, label: a.name + ' (' + a.subscription + ')' }; });
+    if (az.url && !opts.some(function (o) { return o.value === az.url; })) opts.push({ value: az.url, label: shortAccount(az.url) });
+    fillSelect($('azureAccount'), opts, az.url, 'Choose a storage account…');
+  }
+  function renderContainers(names) {
+    var list = names.slice();
+    if (az.container && list.indexOf(az.container) < 0 && !names.length) list.push(az.container);
+    if (list.indexOf(az.container) < 0) az.container = '';
+    fillSelect($('azureContainer'), list.map(function (n) { return { value: n, label: n }; }), az.container, 'Choose a container…');
+  }
+  function azureStatus(text, ok) {
+    $('azureStatus').textContent = text;
+    $('azureStatus').className = 'status ' + (ok === undefined ? '' : ok ? 'ok' : 'err');
+  }
+  function loadAccounts(interactive) {
+    azureStatus(interactive ? 'Waiting for Microsoft sign-in…' : 'Checking Azure sign-in…');
+    vscode.postMessage({ type: 'azureAccounts', interactive: interactive });
+  }
+  function loadContainers() {
+    if (!az.url) return;
+    azureStatus('Loading containers…');
+    vscode.postMessage({ type: 'azureContainers', accountUrl: az.url, tenantId: az.tenant });
+  }
+  function pickAccount(url) {
+    var hit = az.accounts.filter(function (a) { return a.url === url; })[0];
+    if (url !== az.url) az.container = '';
+    az.url = url;
+    if (hit) az.tenant = hit.tenantId;
+    renderContainers([]);
+    loadContainers();
+  }
   function syncAzure() {
-    var send = $('azureSend').value;
-    $('azureFields').hidden = send === 'off';
-    var entra = $('azureAuth').value === 'entra';
-    $('azureConnRow').hidden = entra;
-    $('azureUrlRow').hidden = !entra;
+    var on = $('azureSend').value !== 'off';
+    var was = !$('azureFields').hidden;
+    $('azureFields').hidden = !on;
+    if (on && !was) loadAccounts(false);
   }
   $('azureSend').addEventListener('change', syncAzure);
-  $('azureAuth').addEventListener('change', syncAzure);
-  var AZURE_CONTAINER_OK = /^[a-z0-9](?:[a-z0-9]|-(?!-)){1,61}[a-z0-9]$/;
-  // Returns an error text, or '' when the Azure part of the form is fine. Marks the bad field.
+  $('azureSignIn').addEventListener('click', function () { loadAccounts(true); });
+  $('azureAccount').addEventListener('change', function () { pickAccount($('azureAccount').value); });
+  $('azureContainer').addEventListener('change', function () { az.container = $('azureContainer').value; $('azureContainer').classList.remove('invalid'); });
+  $('azureRefresh').addEventListener('click', function (ev) { ev.preventDefault(); loadContainers(); });
+  $('azureCreate').addEventListener('click', function (ev) {
+    ev.preventDefault();
+    if (!az.url) { azureStatus('Sign in and choose a storage account first.', false); return; }
+    azureStatus('Creating container…');
+    vscode.postMessage({ type: 'azureCreate', accountUrl: az.url, tenantId: az.tenant, name: $('azureNew').value.trim() });
+  });
+  // Returns an error text, or '' when the Azure part of the form is fine.
   function azureProblem() {
-    ['azureConn', 'azureUrl', 'azureContainer'].forEach(function (id) { $(id).classList.remove('invalid'); });
     if ($('azureSend').value === 'off') return '';
-    var bad = function (id, text) { $(id).classList.add('invalid'); $(id).focus(); return text; };
-    if ($('azureAuth').value === 'entra') {
-      if (!/^https:\\/\\/\\S+$/i.test($('azureUrl').value.trim())) return bad('azureUrl', 'Enter the storage account URL, starting with https://');
-    } else if (!$('azureConn').value.trim()) {
-      return bad('azureConn', 'Enter the Azure connection string.');
-    }
-    if (!AZURE_CONTAINER_OK.test($('azureContainer').value.trim())) {
-      return bad('azureContainer', 'Container names are 3-63 characters: lower-case letters, digits and single hyphens.');
-    }
+    if (!az.url) return 'Sign in and choose a storage account.';
+    if (!az.container) { $('azureContainer').classList.add('invalid'); return 'Choose an Azure container.'; }
     return '';
   }
   $('autoTag').addEventListener('change', syncAutoRelease);
@@ -624,10 +668,9 @@ function getHtml(cspSource) {
       readmePath: $('readmePath').value,
       azure: {
         send: $('azureSend').value,
-        auth: $('azureAuth').value,
-        connectionString: $('azureConn').value,
-        accountUrl: $('azureUrl').value,
-        container: $('azureContainer').value,
+        accountUrl: az.url,
+        tenantId: az.tenant,
+        container: az.container,
         overwrite: $('azureOverwrite').checked
       }
     });
@@ -671,15 +714,17 @@ function getHtml(cspSource) {
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
       $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';
-      var az = msg.azure || {};
-      $('azureSend').value = az.send || 'off';
-      $('azureAuth').value = az.auth || 'connectionString';
-      $('azureConn').value = az.connectionString || '';
-      $('azureUrl').value = az.accountUrl || '';
-      $('azureContainer').value = az.container || '';
-      $('azureOverwrite').checked = !!az.overwrite;
+      var saved = msg.azure || {};
+      az = { accounts: [], url: saved.accountUrl || '', tenant: saved.tenantId || '', container: saved.container || '' };
+      $('azureSend').value = saved.send || 'off';
+      renderAccounts();
+      renderContainers([]);
+      azureStatus('');
+      $('azureNew').value = '';
+      $('azureFields').hidden = true; // so syncAzure loads the accounts when uploading is on
+      $('azureOverwrite').checked = !!saved.overwrite;
       $('settingsError').textContent = '';
-      ['azureConn', 'azureUrl', 'azureContainer'].forEach(function (id) { $(id).classList.remove('invalid'); });
+      $('azureContainer').classList.remove('invalid');
       syncAzure();
       syncAutoRelease();
       loadFields();
@@ -689,6 +734,24 @@ function getHtml(cspSource) {
     if (msg.type === 'claudeStatus') {
       $('claudeStatus').textContent = msg.text;
       $('claudeStatus').className = 'status ' + (msg.ok ? 'ok' : 'err');
+    }
+    if (msg.type === 'azureAccounts') {
+      az.signedIn = msg.ok ? msg.text : '';
+      azureStatus(msg.text, msg.ok);
+      if (msg.accounts) {
+        az.accounts = msg.accounts;
+        var known = az.accounts.some(function (a) { return a.url === az.url; });
+        renderAccounts();
+        if (known) pickAccount(az.url);
+        else if (az.accounts.length === 1) { pickAccount(az.accounts[0].url); renderAccounts(); }
+      }
+    }
+    if (msg.type === 'azureContainers' && msg.accountUrl === az.url) {
+      azureStatus(msg.text || az.signedIn || '', msg.text || az.signedIn ? msg.ok : undefined);
+      if (msg.containers) {
+        if (msg.selected) { az.container = msg.selected; $('azureNew').value = ''; }
+        renderContainers(msg.containers);
+      }
     }
     if (msg.type === 'readmePicked') { $('readmePath').value = msg.value || ''; }
     if (msg.type === 'settingsSaved') {

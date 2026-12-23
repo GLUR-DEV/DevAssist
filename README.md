@@ -19,7 +19,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - For AI presets, Claude Code signed in to your account, or an API key for another provider. All four presets default to Claude Code.
 - Node.js and npm, to package the extension.
 - For releases, a GitHub `origin` remote and a GitHub account.
-- For Azure upload, a storage account and an existing container.
+- For Azure upload, a Microsoft account with access to a storage account and the Storage Blob Data Contributor role on it.
 
 ## Installation
 
@@ -98,10 +98,13 @@ With **Auto releaselog** also on, a new tag is followed by a published GitHub re
 
 ### Upload logs to Azure
 
-In Settings, set **Send generated logs to Azure**, the authentication method and the container name.
+1. In Settings, set **Send generated logs to Azure**.
+2. Click **Sign in with Microsoft**. DevAssist signs in with Microsoft Entra ID through VS Code.
+3. Choose a **Storage account**. The list covers the tenants and subscriptions you can access.
+4. Choose a **Container**, or enter a name under **New container** and click **Create**. A private container is created straight away. **↻** reloads the list.
+5. Click **Save**. Saving with an account and container chosen deletes any stored Azure connection string.
 
-- **Connection string**: an account key or SAS connection string.
-- **Microsoft Entra ID**: the storage account URL. You sign in at the first upload and need the Storage Blob Data Contributor role.
+Your account needs the Storage Blob Data Contributor role on the storage account. A new role can take a few minutes to apply.
 
 Uploads happen automatically after a preset saves matching files. A failed upload is retried once.
 
@@ -121,7 +124,7 @@ Items are stored as files in the extension's VS Code global storage folder.
 
 ## Configuration
 
-Change these in the DevAssist Settings form unless noted. API keys and the Azure connection string are kept in VS Code secrets.
+Change these in the DevAssist Settings form unless noted. API keys are kept in VS Code secrets.
 
 | Setting | What it does | Default |
 |---|---|---|
@@ -135,9 +138,8 @@ Change these in the DevAssist Settings form unless noted. API keys and the Azure
 | Release title | Version number or commit message | Version number |
 | README location | README used by the README presets, saved per project | `README.md` |
 | Send generated logs to Azure | Don't send, Changelogs, Release logs or Both | Don't send |
-| Authentication | Connection string or Microsoft Entra ID | Connection string |
-| Connection string / Storage account URL | Where and how to connect to Azure | Empty |
-| Container name | Destination container | Empty |
+| Storage account | Azure storage account to upload to, chosen after Microsoft sign-in | Empty |
+| Container | Destination container | Empty |
 | Overwrite existing files | Replaces files already in the container | Off |
 | Attachments (under each preset) | What the preset sends | Set by the preset |
 | Model row (under each preset) | Provider and model override | Set by the preset |
@@ -171,7 +173,7 @@ Default models:
 - `gemini.js`: Gemini API requests.
 - `git.js`: git diffs, versions, tags and file collection.
 - `github.js`: GitHub release creation.
-- `azure.js`: Azure Blob Storage uploads.
+- `azure.js`: Azure storage account lookup, containers and Blob Storage uploads.
 - `presets/`: a prompt (`.txt`) and its defaults (`.json`) for each preset.
 - `package.json`: extension manifest.
 - `launch.json`: debug configuration.

@@ -2,7 +2,7 @@
   "name": "dev-assist",
   "displayName": "DevAssist",
   "description": "Upload .txt files or paste raw text and save it locally inside VS Code. List, open, search and delete saved items.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "publisher": "GLUR-DEV",
   "license": "UNLICENSED",
   "repository": {

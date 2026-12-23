@@ -10,7 +10,7 @@ const {
 const { PROVIDERS, getProvider, generate } = require('./providers');
 const { findClaude, authStatus, AUTH_ENV } = require('./claudecode');
 const { createRelease } = require('./github');
-const { resolveTarget: resolveAzureTarget, uploadBlob, validContainerName } = require('./azure');
+const azure = require('./azure');
 
 /* ------------------------------- Logging ------------------------------- */
 // "DevAssist" output channel (View > Output). Records why the automation ran or was skipped.
@@ -207,23 +207,20 @@ const LARGE_DIFF = 500 * 1024; // ask before sending requests bigger than this
 // Azure upload of the generated changelog / release notes.
 const AZURE_SEND_KEY = 'devAssist.azure.send'; // 'off' | 'changelog' | 'release' | 'both'
 const AZURE_SENDS = ['off', 'changelog', 'release', 'both'];
-const AZURE_AUTH_KEY = 'devAssist.azure.auth'; // 'connectionString' | 'entra'
-const AZURE_AUTHS = ['connectionString', 'entra'];
 const AZURE_CONTAINER_KEY = 'devAssist.azure.container';
-const AZURE_URL_KEY = 'devAssist.azure.accountUrl'; // Entra ID only: https://<account>.blob.core.windows.net
+const AZURE_URL_KEY = 'devAssist.azure.accountUrl'; // blob endpoint of the chosen storage account
+const AZURE_TENANT_KEY = 'devAssist.azure.tenantId'; // Entra tenant that account belongs to
 const AZURE_OVERWRITE_KEY = 'devAssist.azure.overwrite';
-const AZURE_CONNECTION_SECRET = 'devAssist.azure.connectionString'; // kept in VS Code secrets, like the API keys
-const AZURE_SCOPE = 'https://storage.azure.com/.default';
+const LEGACY_AZURE_SECRET = 'devAssist.azure.connectionString'; // pre-1.0.1, removed once Entra is set up
 
 function getAzureSettings(context) {
   const g = context.globalState;
   const send = g.get(AZURE_SEND_KEY, 'off');
-  const auth = g.get(AZURE_AUTH_KEY, 'connectionString');
   return {
     send: AZURE_SENDS.includes(send) ? send : 'off',
-    auth: AZURE_AUTHS.includes(auth) ? auth : 'connectionString',
     container: String(g.get(AZURE_CONTAINER_KEY, '') || ''),
     accountUrl: String(g.get(AZURE_URL_KEY, '') || ''),
+    tenantId: String(g.get(AZURE_TENANT_KEY, '') || ''),
     overwrite: !!g.get(AZURE_OVERWRITE_KEY, false)
   };
 }
@@ -1017,10 +1014,42 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
   await uploadOutputs(context, written);
 }
 
-// Microsoft Entra ID access token for Azure Storage, from VS Code's built-in Microsoft sign-in.
-async function azureToken() {
-  const session = await vscode.authentication.getSession('microsoft', [AZURE_SCOPE], { createIfNone: true });
-  return session.accessToken;
+/* -------------------------------- Azure -------------------------------- */
+// VS Code's built-in Microsoft sign-in. Returns undefined when `options` don't allow prompting and
+// there is no session yet.
+function azureSession(scope, tenantId, options) {
+  const scopes = tenantId ? [scope, `VSCODE_TENANT:${tenantId}`] : [scope];
+  return vscode.authentication.getSession('microsoft', scopes, options);
+}
+
+function azureTarget(accountUrl, tenantId) {
+  return azure.resolveTarget({
+    accountUrl,
+    getToken: async () => (await azureSession(azure.STORAGE_SCOPE, tenantId, { createIfNone: true })).accessToken
+  });
+}
+
+// Every storage account the signed-in person can see, across their tenants and subscriptions.
+// interactive = the Sign in button: the person can pick the account and is prompted where needed.
+// Returns null when not signed in (and not interactive).
+async function findStorageAccounts(interactive) {
+  const first = await azureSession(azure.ARM_SCOPE, '', interactive ? { createIfNone: true, clearSessionPreference: true } : { createIfNone: false });
+  if (!first) return null;
+  const accounts = [];
+  const problems = [];
+  for (const tenantId of await azure.listTenants(first.accessToken)) {
+    try {
+      const session = await azureSession(azure.ARM_SCOPE, tenantId, { createIfNone: interactive });
+      if (!session) continue;
+      for (const a of await azure.listStorageAccounts(session.accessToken)) accounts.push({ ...a, tenantId });
+    } catch (err) {
+      problems.push(err.message);
+      log(`Azure: could not read tenant ${tenantId}: ${err.message}`);
+    }
+  }
+  if (!accounts.length && problems.length) throw new Error(problems[0]);
+  accounts.sort((a, b) => a.name.localeCompare(b.name));
+  return { accounts, user: first.account.label };
 }
 
 // Sends the generated CHANGELOG-vX-Y-Z.md and/or RELEASE_NOTES-vX-Y-Z.md to the Azure container chosen in
@@ -1038,9 +1067,8 @@ async function uploadOutputs(context, filePaths) {
 
   let target;
   try {
-    if (!validContainerName(az.container)) throw new Error('Set a valid Azure container name in Settings.');
-    const connectionString = az.auth === 'entra' ? '' : (await context.secrets.get(AZURE_CONNECTION_SECRET)) || '';
-    target = resolveAzureTarget({ auth: az.auth, connectionString, accountUrl: az.accountUrl, getToken: azureToken });
+    target = azureTarget(az.accountUrl, az.tenantId);
+    if (!azure.validContainerName(az.container)) throw new Error('Choose an Azure container in Settings.');
   } catch (err) {
     log(`Azure upload skipped: ${err.message}`);
     const pick = await vscode.window.showWarningMessage(`DevAssist: not sent to Azure — ${err.message}`, 'Open Settings');
@@ -1059,7 +1087,7 @@ async function uploadOutputs(context, filePaths) {
         for (let attempt = 1; attempt <= 2; attempt++) {
           try {
             const content = fs.readFileSync(p, 'utf8');
-            const result = await uploadBlob({ target, container: az.container, name, content, overwrite: az.overwrite });
+            const result = await azure.uploadBlob({ target, container: az.container, name, content, overwrite: az.overwrite });
             (result === 'exists' ? existing : sent).push(name);
             log(`Azure: ${name} -> ${az.container}: ${result}.`);
             break;
@@ -1402,7 +1430,7 @@ class SidebarProvider {
       claudePath: g.get(CLAUDE_PATH_KEY, ''),
       readmePath: getReadmePath(this.context),
       ...getAutomation(this.context),
-      azure: { ...getAzureSettings(this.context), connectionString: (await this.context.secrets.get(AZURE_CONNECTION_SECRET)) || '' }
+      azure: getAzureSettings(this.context)
     });
   }
 
@@ -1499,6 +1527,44 @@ class SidebarProvider {
         case 'claudeSignIn':
           claudeSignIn(msg.path);
           break;
+        case 'azureAccounts': {
+          const reply = { type: 'azureAccounts', accounts: null, ok: false };
+          try {
+            const found = await findStorageAccounts(!!msg.interactive);
+            if (!found) reply.text = 'Not signed in.';
+            else {
+              reply.accounts = found.accounts;
+              reply.ok = found.accounts.length > 0;
+              reply.text = `Signed in as ${found.user}.${found.accounts.length ? '' : ' No storage accounts were found.'}`;
+            }
+          } catch (err) {
+            reply.text = `Azure sign-in failed: ${err.message}`;
+          }
+          this.view.webview.postMessage(reply);
+          break;
+        }
+        case 'azureContainers':
+        case 'azureCreate': {
+          const url = String(msg.accountUrl || '');
+          const reply = { type: 'azureContainers', accountUrl: url, containers: null, ok: true, text: '' };
+          try {
+            const target = azureTarget(url, String(msg.tenantId || ''));
+            if (msg.type === 'azureCreate') {
+              const name = String(msg.name || '').trim();
+              if (!azure.validContainerName(name)) throw new Error('Container names are 3-63 characters: lower-case letters, digits and single hyphens.');
+              const result = await azure.createContainer(target, name);
+              log(`Azure: container ${name}: ${result}.`);
+              reply.selected = name;
+              reply.text = result === 'created' ? `Created container "${name}".` : `Container "${name}" already exists.`;
+            }
+            reply.containers = await azure.listContainers(target);
+          } catch (err) {
+            reply.ok = false;
+            reply.text = err.message;
+          }
+          this.view.webview.postMessage(reply);
+          break;
+        }
         case 'browseReadme': {
           const base = (await findRepoRoot(workspaceDir())) || workspaceDir();
           const uris = await vscode.window.showOpenDialog({
@@ -1532,13 +1598,11 @@ class SidebarProvider {
           await g.update(RELEASE_TITLE_KEY, RELEASE_TITLES.includes(msg.releaseTitle) ? msg.releaseTitle : 'version');
           const az = msg.azure || {};
           await g.update(AZURE_SEND_KEY, AZURE_SENDS.includes(az.send) ? az.send : 'off');
-          await g.update(AZURE_AUTH_KEY, AZURE_AUTHS.includes(az.auth) ? az.auth : 'connectionString');
           await g.update(AZURE_CONTAINER_KEY, String(az.container || '').trim());
           await g.update(AZURE_URL_KEY, String(az.accountUrl || '').trim());
+          await g.update(AZURE_TENANT_KEY, String(az.tenantId || '').trim());
           await g.update(AZURE_OVERWRITE_KEY, !!az.overwrite);
-          const conn = String(az.connectionString || '').trim();
-          if (conn) await this.context.secrets.store(AZURE_CONNECTION_SECRET, conn);
-          else await this.context.secrets.delete(AZURE_CONNECTION_SECRET);
+          if (az.accountUrl && az.container) await this.context.secrets.delete(LEGACY_AZURE_SECRET);
           const base = await findRepoRoot(workspaceDir()) || workspaceDir();
           await this.context.workspaceState.update(README_PATH_KEY, normalizeReadmePath(msg.readmePath, base));
           log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, release title: ${msg.releaseTitle}, Azure upload: ${AZURE_SENDS.includes((msg.azure || {}).send) ? msg.azure.send : 'off'}.`);
