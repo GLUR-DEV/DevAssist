@@ -13,6 +13,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - **Autotag**: when enabled, a pushed commit is tagged `vX.Y.Z` and the tag is pushed.
 - **Auto releaselog**: when enabled, a newly created tag gets a published GitHub release built from your release notes.
 - **Azure upload**: when enabled, generated changelogs or release notes are sent to an Azure Blob Storage container.
+- **Task Board link**: DevAssist starts with every VS Code window to link with Task Board.
 
 ## Requirements
 
@@ -103,7 +104,7 @@ To cover the whole history, choose **Changelogs and release logs**, **Changelogs
 
 ### Tag and release on push
 
-Turn on **Autotag** in Settings. DevAssist then checks the latest commit at startup, after saving settings and when git refs change. Once the commit matches its remote branch, DevAssist creates the tag `vX.Y.Z` and pushes it without asking. After you switch repositories, a commit that is already pushed is not tagged.
+Turn on **Autotag** in Settings. Automation stays idle in a window until you open the DevAssist sidebar or use one of its commands there. DevAssist then checks the latest commit at that point, after saving settings and when git refs change. Once the commit matches its remote branch, DevAssist creates the tag `vX.Y.Z` and pushes it without asking. After you switch repositories, a commit that is already pushed is not tagged.
 
 The version comes from the **Version override**, then the commit message, then `package.json`. If none is found, you are asked. No new tag is pushed if the remote already has it or it exists locally on another commit.
 
@@ -187,6 +188,7 @@ Default models:
 - `git.js`: git diffs, versions, tags and file collection.
 - `github.js`: GitHub release creation.
 - `azure.js`: Azure storage account lookup, containers and Blob Storage uploads.
+- `taskboard.js`: link with Task Board.
 - `presets/`: a prompt (`.txt`) and its defaults (`.json`) for each preset.
 - `package.json`: extension manifest.
 - `launch.json`: debug configuration.

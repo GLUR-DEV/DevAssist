@@ -12,6 +12,7 @@ const { PROVIDERS, getProvider, generate } = require('./providers');
 const { findClaude, authStatus, AUTH_ENV } = require('./claudecode');
 const { createRelease } = require('./github');
 const azure = require('./azure');
+const { TaskBoardLink } = require('./taskboard');
 
 /* ------------------------------- Logging ------------------------------- */
 // "DevAssist" output channel (View > Output). Records why the automation ran or was skipped.
@@ -1545,6 +1546,7 @@ class SidebarProvider {
     this.lastGitLog = '';
     this.onSettingsSaved = () => {};
     this.onRepoChanged = () => {};
+    this.onOpened = () => {};
     this.bulkRunning = false;
   }
 
@@ -1611,6 +1613,7 @@ class SidebarProvider {
 
   resolveWebviewView(view) {
     this.view = view;
+    this.onOpened();
     view.webview.options = { enableScripts: true };
     view.webview.html = getHtml(view.webview.cspSource);
     view.onDidChangeVisibility(() => { if (view.visible) this.refreshGit(); });
@@ -1852,38 +1855,54 @@ function activate(context) {
   const release = new AutoRelease(context);
   sidebar.onSettingsSaved = () => release.start();
   sidebar.onRepoChanged = () => { if (release.root !== sidebar.gitState.root) release.start(); };
-  release.start();
+
+  // DevAssist now starts with every window, for the link with Task Board. The automation must not: it tags and
+  // releases, so it still waits until the sidebar is opened or a command is used in this window.
+  let inUse = false;
+  const begin = () => {
+    if (inUse) return;
+    inUse = true;
+    release.start();
+  };
+  sidebar.onOpened = begin;
+  const command = (id, run) => vscode.commands.registerCommand(id, (...args) => {
+    begin();
+    return run(...args);
+  });
+  const whenInUse = (run) => () => { if (inUse) run(); };
+
+  context.subscriptions.push(new TaskBoardLink(context.extension.packageJSON.version, log));
   context.subscriptions.push(release, { dispose: () => sidebar.unwatchGit() });
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider('devAssist.sidebar', sidebar),
 
-    vscode.commands.registerCommand('devAssist.openSettings', () => sidebar.openSettings()),
+    command('devAssist.openSettings', () => sidebar.openSettings()),
 
-    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+    vscode.workspace.onDidChangeWorkspaceFolders(whenInUse(() => {
       workspaceRepos(true);
       sidebar.refreshGit();
       release.start();
-    }),
+    })),
 
     // Edits change "files changed since the last push", so refresh the sidebar when files are saved.
-    vscode.workspace.onDidSaveTextDocument(() => sidebar.scheduleGitRefresh()),
-    vscode.workspace.onDidDeleteFiles(() => sidebar.scheduleGitRefresh()),
-    vscode.workspace.onDidRenameFiles(() => sidebar.scheduleGitRefresh()),
+    vscode.workspace.onDidSaveTextDocument(whenInUse(() => sidebar.scheduleGitRefresh())),
+    vscode.workspace.onDidDeleteFiles(whenInUse(() => sidebar.scheduleGitRefresh())),
+    vscode.workspace.onDidRenameFiles(whenInUse(() => sidebar.scheduleGitRefresh())),
 
-    vscode.commands.registerCommand('devAssist.addFromFile', async () => {
+    command('devAssist.addFromFile', async () => {
       const config = await askPromptConfig(); // provider, model and attachments come first
       if (!config) return;
       await addFromFiles(store, config);
       sidebar.refresh();
     }),
 
-    vscode.commands.registerCommand('devAssist.addFromClipboard', async () => {
+    command('devAssist.addFromClipboard', async () => {
       await addFromClipboard(store);
       sidebar.refresh();
     }),
 
-    vscode.commands.registerCommand('devAssist.list', async () => {
+    command('devAssist.list', async () => {
       const items = store.list();
       if (!items.length) return vscode.window.showInformationMessage('DevAssist: nothing saved yet.');
       const pick = await vscode.window.showQuickPick(toQuickPickItems(items.map((i) => ({ ...i, snippet: '' }))), {
@@ -1892,7 +1911,7 @@ function activate(context) {
       if (pick) await openItem(store, pick.id);
     }),
 
-    vscode.commands.registerCommand('devAssist.search', async () => {
+    command('devAssist.search', async () => {
       const query = await vscode.window.showInputBox({ prompt: 'Search saved text (titles and contents)' });
       if (!query) return;
       const results = store.search(query);
@@ -1904,7 +1923,7 @@ function activate(context) {
       if (pick) await openItem(store, pick.id);
     }),
 
-    vscode.commands.registerCommand('devAssist.delete', async () => {
+    command('devAssist.delete', async () => {
       const items = store.list();
       if (!items.length) return vscode.window.showInformationMessage('DevAssist: nothing saved yet.');
       const pick = await vscode.window.showQuickPick(toQuickPickItems(items.map((i) => ({ ...i, snippet: '' }))), {
