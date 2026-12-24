@@ -2,5 +2,6 @@
 .gitignore
 node_modules/**
 output/**
+**/__pycache__/**
 package-lock.json
 *.vsix

@@ -130,6 +130,7 @@ function getHtml(cspSource) {
   .promptcfg select { flex: 1; min-width: 0; }
   .promptcfg input { flex: 1; min-width: 0; }
   .settings h3 { margin: 10px 0 0; font-size: 1em; }
+  .settings label.sub { margin-left: 22px; }
   .empty { padding: 16px 0; text-align: center; color: var(--vscode-descriptionForeground); }
 </style>
 </head>
@@ -184,6 +185,16 @@ function getHtml(cspSource) {
       <input id="githubUser" type="text" spellcheck="false" placeholder="Owner of the repository's GitHub remote" />
       <span class="hint">Whose public profile CreateProfileReadme and UpdateProfileReadme read. Empty uses the owner of the active repository.</span>
     </label>
+    <div id="cleanRow" class="settings">
+      <h3>Clean new files</h3>
+      <label class="check"><input id="cleanOn" type="checkbox" /> Clean new files before commit
+        <span class="hint">Adds a pre-commit hook to this repository. Files already in the last commit are never changed. Needs Python 3.10 or later.</span>
+      </label>
+      <label class="check sub"><input id="cleanText" type="checkbox" /> Hidden characters in text</label>
+      <label class="check sub"><input id="cleanImages" type="checkbox" /> Metadata in images</label>
+      <span id="cleanRepo" class="hint"></span>
+      <div id="cleanStatus" class="status"></div>
+    </div>
     <h3>Azure upload</h3>
     <label>Send generated logs to Azure
       <select id="azureSend">
@@ -273,6 +284,8 @@ function getHtml(cspSource) {
       <button id="generateAll" class="secondary" type="button" style="flex:none">Generate all</button>
     </div>
     <span class="hint">Regenerates output/vX.Y.Z/ for every version in this repository's history. You confirm before anything is sent.</span>
+    <button id="inspectNew" class="secondary" type="button">Inspect new files</button>
+    <span class="hint">Lists hidden characters and image metadata in files that are not in the last commit. You confirm before anything is cleaned.</span>
   </div>
 
   <div class="section-head"><span>Saved</span><span id="count" class="count">0</span></div>
@@ -686,10 +699,24 @@ function getHtml(cspSource) {
     return '';
   }
   $('autoTag').addEventListener('change', syncAutoRelease);
+
+  var cleanRoot = '';
+  function syncClean() {
+    ['cleanText', 'cleanImages'].forEach(function (id) {
+      $(id).disabled = !$('cleanOn').checked;
+      $(id).parentNode.classList.toggle('disabled', !$('cleanOn').checked);
+    });
+  }
+  function cleanProblem() {
+    return cleanRoot && $('cleanOn').checked && !$('cleanText').checked && !$('cleanImages').checked
+      ? 'Choose what to clean in new files: text, images or both.' : '';
+  }
+  $('cleanOn').addEventListener('change', syncClean);
+  $('inspectNew').addEventListener('click', function () { vscode.postMessage({ type: 'inspectNewFiles' }); });
   $('autoRelease').addEventListener('change', syncReleaseTitle);
 
   $('saveSettings').addEventListener('click', function () {
-    var problem = azureProblem();
+    var problem = cleanProblem() || azureProblem();
     $('settingsError').textContent = problem;
     if (problem) return;
     stashFields();
@@ -711,7 +738,8 @@ function getHtml(cspSource) {
         tenantId: az.tenant,
         container: az.container,
         overwrite: $('azureOverwrite').checked
-      }
+      },
+      clean: { root: cleanRoot, on: $('cleanOn').checked, text: $('cleanText').checked, images: $('cleanImages').checked }
     });
   });
   $('browseReadme').addEventListener('click', function (ev) { ev.preventDefault(); vscode.postMessage({ type: 'browseReadme' }); });
@@ -755,6 +783,16 @@ function getHtml(cspSource) {
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
       $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';
+      var clean = msg.clean || {};
+      cleanRoot = clean.root || '';
+      $('cleanRow').hidden = !cleanRoot;
+      $('cleanOn').checked = !!clean.on;
+      $('cleanText').checked = clean.text !== false;
+      $('cleanImages').checked = clean.images !== false;
+      $('cleanRepo').textContent = 'Repository: ' + (clean.name || '');
+      $('cleanStatus').textContent = 'Checking for Python…';
+      $('cleanStatus').className = 'status';
+      syncClean();
       var saved = msg.azure || {};
       az = { accounts: [], url: saved.accountUrl || '', tenant: saved.tenantId || '', container: saved.container || '' };
       $('azureSend').value = saved.send || 'off';
@@ -775,6 +813,10 @@ function getHtml(cspSource) {
     if (msg.type === 'claudeStatus') {
       $('claudeStatus').textContent = msg.text;
       $('claudeStatus').className = 'status ' + (msg.ok ? 'ok' : 'err');
+    }
+    if (msg.type === 'cleanStatus') {
+      $('cleanStatus').textContent = msg.text;
+      $('cleanStatus').className = 'status ' + (msg.ok ? 'ok' : 'err');
     }
     if (msg.type === 'azureAccounts') {
       az.signedIn = msg.ok ? msg.text : '';

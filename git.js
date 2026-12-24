@@ -315,6 +315,7 @@ async function changesSincePush(root) {
 }
 
 module.exports = {
+  git,
   findRepos, diffRange, changesSincePush, commitFiles, trackedFiles, readFileAt, hasLocalChanges, headHash, commitFile, pushBranch,
   pushState, tagTarget, remoteHasTag, createAndPushTag,
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo

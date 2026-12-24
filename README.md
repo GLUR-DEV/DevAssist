@@ -13,6 +13,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - **Git status**: the sidebar shows the branch and the files and lines changed since the last push.
 - **Autotag**: when enabled, a pushed commit is tagged `vX.Y.Z` and the tag is pushed.
 - **Auto releaselog**: when enabled, a newly created tag gets a published GitHub release built from your release notes.
+- **Clean new files**: when enabled, a pre-commit hook removes hidden characters and image metadata from files that are new to the repository.
 - **Azure upload**: when enabled, generated changelogs or release notes are sent to an Azure Blob Storage container.
 - **Task Board link**: DevAssist starts with every VS Code window to link with Task Board.
 
@@ -23,6 +24,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - For AI presets, Claude Code signed in to your account, or an API key for another provider. All presets default to Claude Code.
 - Node.js and npm, to package the extension.
 - For the profile presets, a public GitHub profile with at least one public repository. No GitHub sign-in is needed.
+- To clean new files, Python 3.10 or later. No Python packages are needed.
 - For releases, a GitHub `origin` remote and a GitHub account.
 - For Azure upload, a Microsoft account with access to a storage account and the Storage Blob Data Contributor role on it.
 
@@ -127,6 +129,26 @@ The version comes from the **Version override**, then the commit message, then `
 
 With **Auto releaselog** also on, a new tag is followed by a published GitHub release. You sign in to GitHub through VS Code. The body comes from `output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md`, so run `Change&ReleaseLog` before pushing.
 
+### Clean new files
+
+1. In Settings, tick **Clean new files before commit** and choose **Hidden characters in text**, **Metadata in images** or both.
+2. Click **Save**. This adds a pre-commit hook to the repository chosen in the sidebar. Other repositories are not affected.
+
+Each commit then cleans the files that are not in the last commit, stages the cleaned versions and continues. Files already in the repository are never changed, even when you edit, move or replace them. The result is shown in a notification, the DevAssist output and the terminal.
+
+- **Text**: removes zero-width, direction-control, tag and soft-hyphen characters and ChatGPT citation markers, and turns unusual spaces into normal ones. Characters that emoji, icon fonts and languages such as Arabic or Hindi need are kept. So is the byte order mark in PowerShell and CSV files. In Markdown front matter and HTML `<meta>` tags, only entries that exist to mark AI content, such as `ai_generated` or `c2pa`, are removed.
+- **Images**: removes EXIF, GPS, XMP, IPTC, C2PA, comments and generation prompts from PNG, JPEG, WebP, GIF, SVG, BMP, TIFF, AVIF and HEIC files. Pixels, animation, rotation and colour profiles are kept. Extra images stored inside a JPEG, such as HDR gain maps, are removed.
+- **Not checked**: other binary files, text that is not UTF-8 or UTF-16, text over 5 MB and images over 50 MB. They are listed and the commit continues. Lockfiles and `node_modules` are always skipped.
+- **Exclusions**: list files in a `.devassistignore` file at the top of the repository, using `.gitignore` patterns.
+- **Originals**: copies from the last 10 cleaning runs are kept in `.git/devassist-backup/`.
+- **Problems**: if a file cannot be cleaned or Python is missing, the commit stops and nothing is changed. `git commit --no-verify` skips the hook.
+
+Watermarks in the pixels of an image, such as SynthID, and patterns in the wording of a text are not removed or detected.
+
+Click **Inspect new files** in the sidebar, or run **DevAssist: Inspect New Files**, to list what would be removed from new staged and untracked files. You can then clean them without committing. This works with the setting off too.
+
+An existing shell hook is kept and runs after the cleaning. DevAssist asks before changing a hook outside `.git`, such as Husky's. Turning the setting off leaves the added lines in such a shared hook, where they do nothing.
+
 ### Upload logs to Azure
 
 1. In Settings, set **Send generated logs to Azure**.
@@ -167,6 +189,7 @@ Change these in the DevAssist Settings form unless noted. API keys are kept in V
 | Autotag | Tags and pushes pushed commits | Off |
 | Auto releaselog | Publishes a GitHub release. Requires Autotag | Off |
 | Release title | Version number or commit message | Version number |
+| Clean new files before commit | Cleans hidden characters, image metadata or both, saved per repository | Off |
 | README location | README used by the README presets, saved per project | `README.md` |
 | GitHub username | Whose public profile the profile presets read | Owner of the repository's GitHub remote |
 | Send generated logs to Azure | Don't send, Changelogs, Release logs or Both | Don't send |
@@ -207,6 +230,8 @@ Default models:
 - `github.js`: GitHub release creation.
 - `profile.js`: public GitHub profile data, and the images for profile READMEs.
 - `azure.js`: Azure storage account lookup, containers and Blob Storage uploads.
+- `cleaner.js`: pre-commit hook setup and the link to the Python cleaner.
+- `cleaner/`: the Python cleaner and its hook. `cleaner/vendor/` holds unmodified files from [watermarks-remover](https://github.com/guillaumemeyer/watermarks-remover), under the MIT license.
 - `taskboard.js`: link with Task Board.
 - `presets/`: a prompt (`.txt`) and its defaults (`.json`) for each preset.
 - `package.json`: extension manifest.

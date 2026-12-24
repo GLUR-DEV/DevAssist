@@ -14,6 +14,7 @@ const { createRelease } = require('./github');
 const azure = require('./azure');
 const profile = require('./profile');
 const { TaskBoardLink } = require('./taskboard');
+const cleaner = require('./cleaner');
 
 /* ------------------------------- Logging ------------------------------- */
 // "DevAssist" output channel (View > Output). Records why the automation ran or was skipped.
@@ -1601,6 +1602,156 @@ class AutoRelease {
   }
 }
 
+/* --------------------------- Clean new files --------------------------- */
+// Logs a cleaner result and returns a one-line summary.
+function describeClean(result, verb) {
+  for (const f of result.changed) log(`  ${f.path}: ${f.removed.map((r) => `${r.what} ×${r.count}`).join(', ')}`);
+  for (const f of result.skipped) log(`  ${f.path}: not checked (${f.reason})`);
+  if (result.backup) log(`  Originals: ${result.backup}`);
+  const skipped = result.skipped.length ? ` ${result.skipped.length} not checked.` : '';
+  return `${verb} ${result.changed.length} of ${result.total} new file${result.total === 1 ? '' : 's'}.${skipped}`;
+}
+
+// Not awaited by callers: a toast with a button only resolves when it is dismissed.
+function toastWithDetails(show, text) {
+  show(`DevAssist: ${text}`, 'Details').then((pick) => { if (pick && channel) channel.show(); });
+}
+
+// Lists what cleaning would remove from new files, then offers to do it. Changes nothing by itself.
+async function inspectNewFiles(context) {
+  const root = await activeRepo(context);
+  if (!root) return vscode.window.showWarningMessage('DevAssist: no git repository was found in this workspace.');
+  const work = (title, command) => vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: `DevAssist: ${title}` },
+    () => cleaner.runCleaner(root, command)
+  );
+  try {
+    const found = await work('inspecting new files…', 'inspect');
+    if (!found.total) return vscode.window.showInformationMessage('DevAssist: there are no new files to check.');
+    log(`Inspected new files in ${root}:`);
+    const summary = describeClean(found, 'Found hidden data in');
+    log(summary);
+    if (!found.changed.length) return toastWithDetails(vscode.window.showInformationMessage, summary);
+    let pick = await vscode.window.showInformationMessage(`DevAssist: ${summary}`, 'Clean now', 'Details');
+    if (pick === 'Details') {
+      channel.show();
+      pick = await vscode.window.showInformationMessage(`DevAssist: clean ${found.changed.length} new file(s)?`, 'Clean now');
+    }
+    if (pick !== 'Clean now') return;
+    const done = await work('cleaning new files…', 'clean');
+    log(`Cleaned new files in ${root}:`);
+    const text = describeClean(done, 'Cleaned');
+    log(text);
+    toastWithDetails(vscode.window.showInformationMessage, text);
+  } catch (err) {
+    log(`Checking new files failed: ${err.message}`);
+    toastWithDetails(vscode.window.showErrorMessage, `new files could not be checked. ${err.message}`);
+  }
+}
+
+// Applies the Settings form to one repository. Returns nothing; problems are shown as notifications.
+async function saveCleaning(context, root, clean) {
+  try {
+    const before = await cleaner.status(root);
+    if (!clean.on) {
+      if (!before.on) return;
+      await cleaner.disable(root);
+      log(`Clean new files: off for ${root}.`);
+      return;
+    }
+    const version = context.extension.packageJSON.version;
+    if (before.on && before.installed && before.text === clean.text && before.images === clean.images && before.version === version) return;
+    if (!(await cleaner.findPython())) throw new Error('Python 3.10 or later was not found. Install it, then save the settings again.');
+    const done = await cleaner.enable(root, clean, version, async (file) =>
+      (await vscode.window.showWarningMessage(
+        `DevAssist: add cleaning to ${file}?`,
+        { modal: true, detail: 'This hook is outside the .git folder, so it may be committed with the project or used by other repositories. The added lines do nothing where cleaning is not turned on.' },
+        'Add'
+      )) === 'Add');
+    log(done
+      ? `Clean new files: on for ${root} (text: ${clean.text}, images: ${clean.images}).`
+      : 'Clean new files was not turned on: the change to the shared hook was declined.');
+  } catch (err) {
+    log(`Clean new files could not be changed: ${err.message}`);
+    vscode.window.showErrorMessage(`DevAssist: the "Clean new files" setting was not changed. ${err.message}`);
+  }
+}
+
+// Shows what the pre-commit hook did, for commits made in VS Code or a terminal, and keeps the hook's
+// copy of the cleaner up to date.
+class CleanWatcher {
+  constructor(context) {
+    this.context = context;
+    this.watchers = [];
+    this.seen = new Map(); // result file -> time of the last run already shown
+    this.run = 0;
+  }
+
+  async start() {
+    const run = ++this.run;
+    const repos = await workspaceRepos();
+    const states = [];
+    for (const { root } of repos) {
+      try {
+        const s = await cleaner.status(root);
+        if (s.on) states.push({ root, ...s });
+      } catch (err) {
+        log(`Clean new files: could not read the state of ${root}: ${err.message}`);
+      }
+    }
+    if (run !== this.run) return; // started again meanwhile
+    this.stop();
+    const version = this.context.extension.packageJSON.version;
+    for (const s of states) {
+      const file = path.join(s.home, 'last-run.json');
+      this.seen.set(file, (this.read(file) || {}).time);
+      const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(s.home), 'last-run.json'));
+      watcher.onDidChange(() => this.show(file, s.root));
+      watcher.onDidCreate(() => this.show(file, s.root));
+      this.watchers.push(watcher);
+      if (s.version === version && s.installed) continue;
+      // A shared hook is only ever changed from Settings, where the user is asked.
+      if (s.installed || !s.shared) {
+        await cleaner.enable(s.root, s, version, async () => false)
+          .then(() => log(`Clean new files: updated the hook in ${s.root}.`), (err) => log(`Clean new files: could not update the hook in ${s.root}: ${err.message}`));
+      } else log(`Clean new files is on for ${s.root}, but its hook is missing. Save the settings again to add it.`);
+    }
+  }
+
+  read(file) {
+    try {
+      return JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      return null; // not there yet, or still being written
+    }
+  }
+
+  show(file, root) {
+    const result = this.read(file);
+    if (!result || result.time === this.seen.get(file)) return;
+    this.seen.set(file, result.time);
+    if (result.error) {
+      log(`Commit stopped in ${root}, new files were not cleaned: ${result.error}`);
+      toastWithDetails(vscode.window.showErrorMessage, `commit stopped, new files were not cleaned. ${result.error}`);
+      return;
+    }
+    log(`Checked the new files in a commit in ${root}:`);
+    const text = describeClean(result, 'Cleaned');
+    log(text);
+    if (result.changed.length || result.skipped.length) toastWithDetails(vscode.window.showInformationMessage, text);
+  }
+
+  stop() {
+    for (const w of this.watchers) w.dispose();
+    this.watchers = [];
+  }
+
+  dispose() {
+    this.run++;
+    this.stop();
+  }
+}
+
 /* ------------------------------ Helpers -------------------------------- */
 function titleFromText(text) {
   const firstLine = text.trim().split(/\r?\n/)[0] || 'Untitled';
@@ -1736,6 +1887,8 @@ class SidebarProvider {
     await vscode.commands.executeCommand('devAssist.sidebar.focus');
     if (!this.view) return;
     const g = this.context.globalState;
+    const root = await activeRepo(this.context);
+    const clean = root ? await cleaner.status(root).catch(() => null) : null;
     const keys = {};
     for (const p of PROVIDERS) keys[p.id] = (await this.context.secrets.get(apiKeySecret(p.id))) || '';
     this.view.webview.postMessage({
@@ -1749,7 +1902,16 @@ class SidebarProvider {
       readmePath: getReadmePath(this.context),
       githubUser: g.get(GITHUB_USER_KEY, ''),
       ...getAutomation(this.context),
-      azure: getAzureSettings(this.context)
+      azure: getAzureSettings(this.context),
+      clean: clean ? { root, name: path.basename(root), on: clean.on, text: clean.text, images: clean.images } : null
+    });
+    if (!clean) return;
+    const python = await cleaner.findPython();
+    const hook = clean.on ? (clean.installed ? 'Hook installed' : 'Hook missing, save to add it') : 'Hook not installed';
+    this.view.webview.postMessage({
+      type: 'cleanStatus',
+      ok: !!python && (!clean.on || clean.installed),
+      text: `${hook}. ${python ? `Python ${python.version} found.` : 'Python 3.10 or later was not found.'}`
     });
   }
 
@@ -1860,6 +2022,10 @@ class SidebarProvider {
           this.refreshGit();
           break;
         }
+        case 'inspectNewFiles':
+          await inspectNewFiles(this.context);
+          this.refreshGit();
+          break;
         case 'claudeStatus': {
           const status = await claudeStatus(msg.path);
           this.view.webview.postMessage({ type: 'claudeStatus', ok: status.ok, text: status.text });
@@ -1947,6 +2113,10 @@ class SidebarProvider {
           if (az.accountUrl && az.container) await this.context.secrets.delete(LEGACY_AZURE_SECRET);
           const base = (await activeRepo(this.context)) || workspaceDir();
           await this.context.workspaceState.update(README_PATH_KEY, normalizeReadmePath(msg.readmePath, base));
+          const clean = msg.clean || {};
+          if ((await workspaceRepos()).some((r) => r.root === clean.root)) {
+            await saveCleaning(this.context, clean.root, { on: !!clean.on, text: !!clean.text, images: !!clean.images });
+          }
           log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, release title: ${msg.releaseTitle}, Azure upload: ${AZURE_SENDS.includes((msg.azure || {}).send) ? msg.azure.send : 'off'}.`);
           this.onSettingsSaved();
           this.view.webview.postMessage({ type: 'settingsSaved' });
@@ -1996,7 +2166,9 @@ function activate(context) {
   const sidebar = new SidebarProvider(context, store);
   migrateSettings(context);
   const release = new AutoRelease(context);
-  sidebar.onSettingsSaved = () => release.start();
+  const cleanWatcher = new CleanWatcher(context);
+  cleanWatcher.start(); // only reports on commits, so unlike the automation it need not wait
+  sidebar.onSettingsSaved = () => { release.start(); cleanWatcher.start(); };
   sidebar.onRepoChanged = () => { if (release.root !== sidebar.gitState.root) release.start(); };
 
   // DevAssist now starts with every window, for the link with Task Board. The automation must not: it tags and
@@ -2015,18 +2187,26 @@ function activate(context) {
   const whenInUse = (run) => () => { if (inUse) run(); };
 
   context.subscriptions.push(new TaskBoardLink(context.extension.packageJSON.version, log));
-  context.subscriptions.push(release, { dispose: () => sidebar.unwatchGit() });
+  context.subscriptions.push(release, cleanWatcher, { dispose: () => sidebar.unwatchGit() });
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider('devAssist.sidebar', sidebar),
 
     command('devAssist.openSettings', () => sidebar.openSettings()),
+    command('devAssist.inspectNewFiles', async () => {
+      await inspectNewFiles(context);
+      sidebar.refreshGit();
+    }),
 
     vscode.workspace.onDidChangeWorkspaceFolders(whenInUse(() => {
       workspaceRepos(true);
       sidebar.refreshGit();
       release.start();
     })),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      workspaceRepos(true);
+      cleanWatcher.start();
+    }),
 
     // Edits change "files changed since the last push", so refresh the sidebar when files are saved.
     vscode.workspace.onDidSaveTextDocument(whenInUse(() => sidebar.scheduleGitRefresh())),
