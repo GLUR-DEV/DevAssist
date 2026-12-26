@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const { get, api } = require('./profile');
 
 // Portfolio highlights: reads a project's published changelogs from the portfolio website and turns the model's picks
@@ -6,7 +7,7 @@ const { get, api } = require('./profile');
 
 const DEFAULT_SITE = 'https://glursolutions.com';
 const DRAFT_CONTAINER = 'highlight-drafts'; // private; the admin app reads it
-const STEP_2 = /^===STEP 2===[ \t]*$/m;
+const STEPS = /^===STEP \d===[ \t]*$/m;
 const NOTES_MAX = 2500; // characters of each version's GitHub release notes that are sent
 const DIFF_MAX = 45 * 1024; // characters of code sent for each highlight
 const DIFF_FILE_MAX = 12 * 1024; // so one big file can't push out the rest
@@ -113,9 +114,9 @@ async function readReleases(repo, token) {
 
 /* -------------------------------- Prompts ------------------------------- */
 const splitPreset = (text) => {
-  const [pick, write] = text.split(STEP_2);
-  if (!write) throw new Error('the PortfolioHighlights preset has no "===STEP 2===" line.');
-  return { pick: pick.trim(), write: write.trim() };
+  const [pick, write, plan, look] = text.split(STEPS).map((s) => s.trim());
+  if (!look) throw new Error('the PortfolioHighlights preset needs the lines "===STEP 2===", "===STEP 3===" and "===STEP 4===".');
+  return { pick, write, plan, look };
 };
 
 const skillsSection = (skills) => `## Skills on the website\n${skills.join(', ') || '(none)'}\n`;
@@ -286,6 +287,7 @@ function readTexts(reply, picks) {
 
 /* --------------------------------- Draft -------------------------------- */
 // The file the admin app imports. `commits`: Map of version -> pushed commit hash, for versions without a release.
+// `key` stays with a highlight after it is published, so its pictures can be taken again.
 function buildDraft({ repo, mode, logs, highlights, milestones, suggestions, releases, commits }) {
   const dateOf = (v) => logs.find((l) => l.version === v).date;
   return {
@@ -298,7 +300,8 @@ function buildDraft({ repo, mode, logs, highlights, milestones, suggestions, rel
       const hasRelease = releases.notes.has(h.version);
       return {
         area: h.area, version: h.version, title: h.title, problem: h.problem, fix: h.fix, result: h.result, skills: h.skills,
-        hasRelease, commit: !hasRelease && releases.isPublic ? commits.get(h.version) || null : null, why: h.why
+        hasRelease, commit: !hasRelease && releases.isPublic ? commits.get(h.version) || null : null, why: h.why,
+        key: crypto.randomBytes(6).toString('hex')
       };
     }),
     milestones: milestones.filter((m) => dateOf(m.version)).map((m) => ({ date: dateOf(m.version), version: m.version, text: m.text }))
@@ -308,9 +311,12 @@ function buildDraft({ repo, mode, logs, highlights, milestones, suggestions, rel
 }
 
 // Where the admin app looks: a folder per repository, in lower case.
-const draftBlobName = (repo, now) => `${repo.toLowerCase()}/${now.toISOString().slice(0, 19).replace(/:/g, '-')}Z.json`;
+const draftBlobName = (repo, now, prefix = '') => `${repo.toLowerCase()}/${prefix}${now.toISOString().slice(0, 19).replace(/:/g, '-')}Z.json`;
+
+// New pictures for highlights the admin already has. `entries`: [{ key, pictures }].
+const buildPicturesDraft = (repo, entries) => ({ schema: 1, repository: repo, mode: 'pictures', highlights: entries });
 
 module.exports = {
-  DEFAULT_SITE, DRAFT_CONTAINER, siteOrigin, listProjects, readProject, readChangelogs, readReleases, compareVersions, newest,
-  splitPreset, pickPrompt, writePrompt, retryPrompt, trimDiff, isNear, namesOther, matchCommits, readPicks, readTexts, buildDraft, draftBlobName
+  DEFAULT_SITE, DRAFT_CONTAINER, pool, siteOrigin, listProjects, readProject, readChangelogs, readReleases, compareVersions, newest,
+  splitPreset, pickPrompt, writePrompt, retryPrompt, trimDiff, isNear, namesOther, matchCommits, parseReply, readPicks, readTexts, buildDraft, buildPicturesDraft, draftBlobName
 };

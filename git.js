@@ -5,10 +5,10 @@ const path = require('path');
 const UNCOMMITTED = 'uncommitted';
 const VERSION_RE = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)/;
 
-function git(cwd, args) {
+function git(cwd, args, extraEnv) {
   return new Promise((resolve, reject) => {
     // GIT_TERMINAL_PROMPT=0: fail instead of hanging if a push needs credentials we can't ask for.
-    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', ...extraEnv };
     execFile('git', args, { cwd, env, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) return reject(new Error((stderr || err.message).trim()));
       resolve(stdout);

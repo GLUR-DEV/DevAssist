@@ -94,23 +94,25 @@ async function authStatus(exe) {
 }
 
 // Sends one prompt and returns the reply text. The prompt goes over stdin because it can be megabytes.
-// Temperature can't be set through Claude Code.
-async function generate({ claudePath, model, prompt, token }) {
+// `images` are WebP pictures as base64, shown after the prompt. Temperature can't be set through Claude Code.
+async function generate({ claudePath, model, prompt, token, images = [] }) {
   if (!claudePath) throw new Error('Claude Code was not found. Set its path in DevAssist Settings.');
   const args = [
     '-p',
     '--model', model,
-    '--output-format', 'json',
+    ...(images.length ? ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'] : ['--output-format', 'json']),
     '--tools', '', // text only: it can't read, edit or run anything
     '--safe-mode', // no CLAUDE.md, hooks, plugins or MCP servers
     '--strict-mcp-config',
     '--no-session-persistence',
     '--system-prompt', SYSTEM_PROMPT
   ];
-  const r = await run(claudePath, args, { input: prompt, token, timeout: RUN_TIMEOUT });
+  const content = [{ type: 'text', text: prompt }, ...images.map((data) => ({ type: 'image', source: { type: 'base64', media_type: 'image/webp', data } }))];
+  const input = images.length ? JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n' : prompt;
+  const r = await run(claudePath, args, { input, token, timeout: RUN_TIMEOUT });
   let json;
   try {
-    const parsed = JSON.parse(r.stdout);
+    const parsed = JSON.parse(images.length ? `[${r.stdout.trim().split('\n').join(',')}]` : r.stdout); // one message per line with images
     json = Array.isArray(parsed) ? parsed.find((m) => m.type === 'result') : parsed;
   } catch {
     json = null;

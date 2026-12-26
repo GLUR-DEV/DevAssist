@@ -73,9 +73,9 @@ function openaiChat({ baseUrl, apiKey, model, prompt, token, temperature }) {
   });
 }
 
-function generate({ provider, baseUrl, apiKey, model, prompt, token, temperature, claudePath }) {
+function generate({ provider, baseUrl, apiKey, model, prompt, token, temperature, claudePath, images }) {
   const p = getProvider(provider);
-  if (p.type === 'claude-code') return claudeCode.generate({ claudePath, model, prompt, token });
+  if (p.type === 'claude-code') return claudeCode.generate({ claudePath, model, prompt, token, images }); // the only one that can be sent pictures
   if (p.type === 'gemini') return gemini.generate({ apiKey, model, prompt, token, temperature });
   const url = p.id === 'custom' ? baseUrl : p.baseUrl;
   if (!url) return Promise.reject(new Error('Set a base URL for the custom provider in Settings.'));

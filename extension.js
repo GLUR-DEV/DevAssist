@@ -6,7 +6,7 @@ const { getHtml } = require('./webview');
 const {
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
   , pushState, tagTarget, isPushed, remoteHasTag, createAndPushTag, hasLocalChanges, headHash, commitFile, commitFiles, pushBranch, trackedFiles, readFileAt, changesSincePush
-  , findRepos, diffRange
+  , findRepos, diffRange, git
 } = require('./git');
 const { PROVIDERS, getProvider, generate } = require('./providers');
 const { findClaude, authStatus, AUTH_ENV } = require('./claudecode');
@@ -14,6 +14,8 @@ const { createRelease } = require('./github');
 const azure = require('./azure');
 const profile = require('./profile');
 const portfolio = require('./portfolio');
+const screenshots = require('./screenshots');
+const { findBrowser } = require('./browser');
 const { TaskBoardLink } = require('./taskboard');
 const cleaner = require('./cleaner');
 
@@ -208,6 +210,8 @@ const GITHUB_USER_KEY = 'devAssist.githubUser'; // whose profile the profile pre
 const PORTFOLIO_PRESET = 'PortfolioHighlights.txt'; // gets the published changelogs, returns highlights for the portfolio website's admin
 const PORTFOLIO_SITE_KEY = 'devAssist.portfolioSite'; // '' = portfolio.DEFAULT_SITE
 const PORTFOLIO_REPOS_KEY = 'devAssist.portfolioRepos'; // { ['owner/name' in lower case]: { slug, toVersion } | { off: true } }
+const PICTURE_COMMANDS_KEY = 'devAssist.pictureCommands'; // { [repository folder]: hash of the .devassist folder whose commands were allowed }
+const SOURCE_MIN = 0.5; // how sure a guessed commit must be before its version is photographed
 const README_PATH_KEY = 'devAssist.readmePath'; // per workspace; relative to the repo root (or absolute)
 const README_DEFAULT_PATH = 'README.md';
 const README_TEMPERATURE = 0.2; // keep README rewrites close to the original
@@ -1044,21 +1048,26 @@ const savePortfolioRepo = (context, repo, entry) =>
 
 // Asks for JSON and lets the model correct a reply with problems once. What is still wrong after that is left out by
 // `read`, or flagged on the review page when it is only too long.
-async function askForJson(ai, prompt, read, token) {
-  let reply = await generate({ ...ai, prompt, token });
+async function askTwice(ai, prompt, read, token, images) {
+  let reply = await generate({ ...ai, prompt, token, images });
   let result = read(reply);
   if (result.problems.length) {
     log(`PortfolioHighlights: asking for corrections: ${result.problems.join(' ')}`);
-    const second = await generate({ ...ai, prompt: portfolio.retryPrompt(prompt, reply, result.problems), token });
+    const second = await generate({ ...ai, prompt: portfolio.retryPrompt(prompt, reply, result.problems), token, images });
     const again = read(second);
     if (again.value || !result.value) { reply = second; result = again; }
     if (result.problems.length) log(`PortfolioHighlights: still not right: ${result.problems.join(' ')}`);
   }
-  if (!result.value) {
+  return { value: result.value, reply };
+}
+
+async function askForJson(ai, prompt, read, token) {
+  const { value, reply } = await askTwice(ai, prompt, read, token);
+  if (!value) {
     await openUntitled(reply);
     throw new Error('the model did not return usable JSON, so no draft was made. Its reply is open in a new tab.');
   }
-  return result.value;
+  return value;
 }
 
 // Which project on the website this repository belongs to. Asked once, then remembered. '' when cancelled.
@@ -1072,24 +1081,70 @@ async function choosePortfolioProject(context, site, repo, token) {
   return pick.slug;
 }
 
+// { repo, site, az } for the portfolio commands, or null after telling the person what is missing.
+async function portfolioTarget(context, root) {
+  if (!root) { vscode.window.showWarningMessage('DevAssist: no git repository was found in this workspace.'); return null; }
+  const repo = await githubRepo(root);
+  if (!repo) { vscode.window.showWarningMessage('DevAssist: portfolio highlights need a repository with a GitHub origin remote.'); return null; }
+  const site = portfolio.siteOrigin(context.globalState.get(PORTFOLIO_SITE_KEY, ''));
+  const az = getAzureSettings(context);
+  if (site && az.accountUrl) return { repo, site, az };
+  const what = site ? 'choose a storage account under Azure upload' : 'enter your portfolio website as a full https:// address';
+  const pick = await vscode.window.showWarningMessage(`DevAssist: ${what} in Settings first.`, 'Open Settings');
+  if (pick) vscode.commands.executeCommand('devAssist.openSettings');
+  return null;
+}
+
+const portfolioProgress = (title, task) => vscode.window.withProgress(
+  { location: vscode.ProgressLocation.Notification, title: `DevAssist: ${title}…`, cancellable: true }, (p, token) => task(token, p));
+
+// The code behind the changelogs. Returns a function that gives, for one of them:
+//   text, guessed: its diff, and whether the commits were found by a text search
+//   link: the commit to link to, '' when unsure
+//   after, before: the commits to photograph, '' when unknown
+async function versionSources(root, versions) {
+  const history = await listCommits(root);
+  const { groups } = await versionGroups(root, history);
+  const single = new Map(); // commit hash -> its own diff
+  const diffOf = async (c) => {
+    if (!single.has(c.hash)) single.set(c.hash, await diffFor(root, c.hash));
+    return single.get(c.hash);
+  };
+  const parentOf = async (hash) => {
+    try { return (await git(root, ['rev-parse', '--verify', '--quiet', `${hash}^`])).trim(); } catch { return ''; }
+  };
+  return async (changes) => {
+    const { version } = changes;
+    const group = groups.find((g) => g.version === version && g.commits.some((c) => portfolio.isNear(changes, c)));
+    if (group) {
+      const [last, first] = [group.commits[0].hash, group.commits[group.commits.length - 1].hash];
+      return { text: await versionDiff(root, group), guessed: false, link: last, after: last, before: await parentOf(first) };
+    }
+    // No commit names this version: look for its changes in the commits of that day
+    const near = history.filter((c) => portfolio.isNear(changes, c) && !portfolio.namesOther(c.subject, version, versions));
+    for (const c of near) c.diff = await diffOf(c);
+    const { matches, sure } = portfolio.matchCommits(changes, near);
+    log(`PortfolioHighlights: no commit names v${version}. ${matches.length ? `Closest: ${matches.map((m) => `${shortHash(m.hash)} (${Math.round(m.score * 100)}%)`).join(', ')}${sure ? ', used for the link' : ''}.` : 'Only its changelog is used.'}`);
+    // The work can be spread over a few commits: photograph from before the oldest to after the newest
+    const likely = history.filter((c) => matches.some((m) => m.hash === c.hash && m.score >= SOURCE_MIN)).map((c) => c.hash);
+    const after = likely[0] || (await tagTarget(root, `v${version}`));
+    return {
+      text: matches.map((m) => single.get(m.hash)).join('\n'), guessed: matches.length > 0, link: sure ? matches[0].hash : '',
+      after, before: after ? await parentOf(likely[likely.length - 1] || after) : ''
+    };
+  };
+}
+
 // PortfolioHighlights: picks the best work from the changelogs published on the portfolio website, checks each pick
 // against its code, and sends a draft to the private container the website's admin reads. Nothing is published.
 async function runPortfolioPreset(context, presetText, preset, ai, root) {
-  if (!root) return vscode.window.showWarningMessage('DevAssist: no git repository was found in this workspace.');
-  const repo = await githubRepo(root);
-  if (!repo) return vscode.window.showWarningMessage('DevAssist: portfolio highlights need a repository with a GitHub origin remote.');
-  const site = portfolio.siteOrigin(context.globalState.get(PORTFOLIO_SITE_KEY, ''));
-  const az = getAzureSettings(context);
-  if (!site || !az.accountUrl) {
-    const what = site ? 'choose a storage account under Azure upload' : 'enter your portfolio website as a full https:// address';
-    const pick = await vscode.window.showWarningMessage(`DevAssist: ${what} in Settings first.`, 'Open Settings');
-    if (pick) vscode.commands.executeCommand('devAssist.openSettings');
-    return;
-  }
-  const progress = (title, task) => vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: `DevAssist: ${title}…`, cancellable: true }, (_p, token) => task(token));
+  const target = await portfolioTarget(context, root);
+  if (!target) return;
+  const { repo, site, az } = target;
+  const progress = portfolioProgress;
 
   let draft;
+  let taken = { results: new Map() };
   let slug = portfolioRepo(context, repo).slug;
   try {
     const step = portfolio.splitPreset(presetText);
@@ -1130,7 +1185,7 @@ async function runPortfolioPreset(context, presetText, preset, ai, root) {
     if (logs.length < versions.length) log(`PortfolioHighlights: ${versions.length - logs.length} changelog(s) could not be read and are left out.`);
     const first = portfolio.pickPrompt(step.pick, { project: data.project, skills: data.skills, logs, notes: releases.notes, approved, date: localDate() });
     if (!(await confirmLarge(first, ai.model))) return;
-    const picks = await progress(`choosing highlights on ${ai.model} (step 1 of 2)`, (token) =>
+    const picks = await progress(`choosing highlights on ${ai.model} (step 1 of 3)`, (token) =>
       askForJson(ai, first, (reply) => portfolio.readPicks(reply, logs.map((l) => l.version), isAddition), token));
     if (!picks.highlights.length && !picks.milestones.length) {
       return vscode.window.showInformationMessage('DevAssist: nothing since then is strong enough to add to the portfolio, so no draft was made.');
@@ -1139,67 +1194,188 @@ async function runPortfolioPreset(context, presetText, preset, ai, root) {
     // 2. Write each one, checked against the code of its version
     let highlights = [];
     const commits = new Map();
+    const sources = new Map();
     if (picks.highlights.length) {
-      const history = await listCommits(root);
-      const { groups } = await versionGroups(root, history);
-      const diffs = new Map();
-      const single = new Map(); // commit hash -> its own diff
-      const diffOf = async (c) => {
-        if (!single.has(c.hash)) single.set(c.hash, await diffFor(root, c.hash));
-        return single.get(c.hash);
-      };
+      const sourceOf = await versionSources(root, data.versions);
       for (const version of new Set(picks.highlights.map((h) => h.version))) {
-        const changes = logs.find((l) => l.version === version);
-        const group = groups.find((g) => g.version === version && g.commits.some((c) => portfolio.isNear(changes, c)));
-        let link = '';
-        if (group) {
-          diffs.set(version, { text: await versionDiff(root, group), guessed: false });
-          link = group.commits[0].hash;
-        } else { // no commit names this version: look for its changes in the commits of that day
-          const near = history.filter((c) => portfolio.isNear(changes, c) && !portfolio.namesOther(c.subject, version, data.versions));
-          for (const c of near) c.diff = await diffOf(c);
-          const { matches, sure } = portfolio.matchCommits(changes, near);
-          log(`PortfolioHighlights: no commit names v${version}. ${matches.length ? `Closest: ${matches.map((m) => `${shortHash(m.hash)} (${Math.round(m.score * 100)}%)`).join(', ')}${sure ? ', used for the link' : ''}.` : 'Only its changelog is used.'}`);
-          if (matches.length) diffs.set(version, { text: matches.map((m) => single.get(m.hash)).join('\n'), guessed: true });
-          if (sure) link = matches[0].hash;
-        }
-        if (link && (await isPushed(root, link))) commits.set(version, link);
+        const source = await sourceOf(logs.find((l) => l.version === version));
+        sources.set(version, source);
+        if (source.link && (await isPushed(root, source.link))) commits.set(version, source.link);
       }
-      const second = portfolio.writePrompt(step.write, picks.highlights, { skills: data.skills, logs, diffs, date: localDate() });
+      const second = portfolio.writePrompt(step.write, picks.highlights, { skills: data.skills, logs, diffs: sources, date: localDate() });
       if (!(await confirmLarge(second, ai.model))) return;
-      highlights = await progress(`writing ${picks.highlights.length} highlights on ${ai.model} (step 2 of 2)`, (token) =>
+      highlights = await progress(`writing ${picks.highlights.length} highlights on ${ai.model} (step 2 of 3)`, (token) =>
         askForJson(ai, second, (reply) => portfolio.readTexts(reply, picks.highlights), token));
     }
     if (!highlights.length && (!isAddition || !picks.milestones.length)) {
       return vscode.window.showWarningMessage('DevAssist: none of the picks held up against the code, so no draft was made.');
     }
     draft = portfolio.buildDraft({ repo, mode: isAddition ? 'changes' : 'fresh', logs, highlights, milestones: picks.milestones, suggestions: picks.suggestions, releases, commits });
+
+    // 3. Photograph each one before and after its change
+    if (draft.highlights.length) {
+      taken = await takePortfolioPictures(context, ai, root, step, draft.highlights.map((h) => pictureJob(h, sources.get(h.version), data.versions)));
+      if (taken.cancelled) {
+        const pick = await vscode.window.showWarningMessage('DevAssist: taking pictures was cancelled. The text of the draft is ready.', { modal: true }, 'Send without pictures');
+        if (!pick) return;
+      }
+      for (const h of draft.highlights) {
+        const r = taken.results.get(h.key);
+        if (r) h.pictures = r.pictures;
+        else if (taken.note) h.pictures = { before: null, after: null, sampleData: false, note: `No picture: ${taken.note}`.slice(0, 300) };
+      }
+    }
   } catch (err) {
     log(`PortfolioHighlights: ${err.message}`);
     return vscode.window.showErrorMessage(`DevAssist: ${err.message}`);
   }
-  return sendPortfolioDraft(context, { root, repo, slug, site, az, draft });
+  return sendPortfolioDraft(context, { root, repo, slug, site, az, draft, taken });
 }
 
-// Saves the draft to output/highlights/ first, so a failed upload never costs another run, then sends it to Azure.
-async function sendPortfolioDraft(context, { root, repo, slug, site, az, draft }) {
-  const name = portfolio.draftBlobName(repo, new Date());
+// What screenshots.js needs to know about one highlight. `source` comes from versionSources.
+function pictureJob(h, source, versions) {
+  const beforeVersion = portfolio.newest(versions.filter((v) => portfolio.compareVersions(v, h.version) < 0));
+  return {
+    key: h.key, title: h.title, version: h.version, problem: h.problem, fix: h.fix, result: h.result, diff: portfolio.trimDiff(source.text),
+    beforeVersion, after: source.after, before: beforeVersion ? source.before : ''
+  };
+}
+
+// Takes the pictures of `jobs`. Resolves { results: Map of key -> { pictures, files, plan } }, with `note` when none could be
+// taken at all, or `cancelled`. It never throws: a draft without pictures is still worth sending.
+async function takePortfolioPictures(context, ai, root, prompts, jobs) {
+  const none = (note) => {
+    log(`PortfolioHighlights: no pictures: ${note}`);
+    return { results: new Map(), note };
+  };
+  let cancelled = false;
+  try {
+    const setup = screenshots.readSetup(root);
+    if (!setup) return none(`this repository has no ${screenshots.SETUP_FILE} yet.`);
+    const browserPath = findBrowser();
+    if (!browserPath) return none('Chrome or Edge is needed, and neither was found.');
+    if (setup.commands) {
+      const allowed = context.globalState.get(PICTURE_COMMANDS_KEY, {}) || {};
+      const hash = screenshots.setupHash(root);
+      if (allowed[root] !== hash) {
+        const pick = await vscode.window.showWarningMessage('DevAssist: run these commands in copies of old versions to take pictures?', {
+          modal: true, detail: `${setup.commands}\n\nThey come from ${screenshots.SETUP_FILE}. You are asked again when that folder changes.`
+        }, 'Run');
+        if (pick !== 'Run') return none('running the app was not allowed.');
+        await context.globalState.update(PICTURE_COMMANDS_KEY, { ...allowed, [root]: hash });
+      }
+    }
+    const results = await portfolioProgress(`taking pictures on ${ai.model}`, async (token, p) => {
+      token.onCancellationRequested(() => { cancelled = true; });
+      const ask = async (prompt, read, images) => {
+        const { value } = await askTwice(ai, prompt, (reply) => read(portfolio.parseReply(reply)), token, images);
+        if (!value) throw new Error('the model did not return a usable plan.');
+        return value;
+      };
+      return screenshots.takePictures({
+        root, setup, browserPath, jobs, prompts, ask, look: getProvider(ai.provider).type === 'claude-code', token, log,
+        report: (message) => p.report({ message })
+      });
+    });
+    return { results };
+  } catch (err) {
+    if (cancelled) return { results: new Map(), cancelled };
+    return none(err.message);
+  }
+}
+
+// Takes the pictures of one highlight again, from the last draft or the approved ones, and sends only those pictures.
+async function retakePictures(context, presetText, ai, root) {
+  const target = await portfolioTarget(context, root);
+  if (!target) return;
+  const { repo, site, az } = target;
+  try {
+    let { slug } = portfolioRepo(context, repo);
+    if (!slug) slug = await portfolioProgress('reading your portfolio projects', (token) => choosePortfolioProject(context, site, repo, token));
+    if (!slug) return;
+    const data = await portfolioProgress(`reading ${slug} from ${new URL(site).hostname}`, (token) => portfolio.readProject(site, slug, token));
+    const saved = savedDrafts(root);
+    const items = [
+      ...(data.project.highlights || []).map((h) => ({ h, from: 'approved' })), ...saved.highlights.map((h) => ({ h, from: 'last draft' }))
+    ].filter((x, i, all) => x.h.key && all.findIndex((o) => o.h.key === x.h.key) === i);
+    if (!items.length) return vscode.window.showInformationMessage('DevAssist: there is nothing to retake. Only highlights drafted with DevAssist 1.4.0 or later can get new pictures.');
+    const pick = await vscode.window.showQuickPick(items.map((x) => ({ label: x.h.title, description: `v${x.h.version}, ${x.from}`, h: x.h })), {
+      title: `DevAssist: retake the pictures of which highlight of ${data.project.title}?`, placeHolder: 'The current pictures stay until you replace them in the admin', ignoreFocusOut: true
+    });
+    if (!pick) return;
+    const note = await vscode.window.showInputBox({
+      title: 'DevAssist: what should be different?', prompt: 'Optional. For example: show the filter open, or use the phone size.', ignoreFocusOut: true
+    });
+    if (note === undefined) return;
+    const { h } = pick;
+    const [changes] = await portfolioProgress(`reading the changelog of v${h.version}`, (token) => portfolio.readChangelogs(site, slug, [h.version], token));
+    if (!changes) return vscode.window.showWarningMessage(`DevAssist: the changelog of v${h.version} could not be read.`);
+    const source = await (await versionSources(root, data.versions))(changes);
+    const job = { ...pictureJob(h, source, data.versions), note: note.trim().slice(0, 500), lastPlan: saved.plans[h.key], retake: true };
+    const taken = await takePortfolioPictures(context, ai, root, portfolio.splitPreset(presetText), [job]);
+    if (taken.cancelled) return;
+    const result = taken.results.get(h.key);
+    if (!result || !result.pictures.after) {
+      const why = result ? result.pictures.note : `No picture: ${taken.note}`;
+      return vscode.window.showWarningMessage(`DevAssist: nothing was sent. ${why}`);
+    }
+    return sendPortfolioDraft(context, { root, repo, slug, site, az, draft: portfolio.buildPicturesDraft(repo, [{ key: h.key, pictures: result.pictures }]), taken });
+  } catch (err) {
+    log(`PortfolioHighlights: ${err.message}`);
+    return vscode.window.showErrorMessage(`DevAssist: ${err.message}`);
+  }
+}
+
+// What output/highlights/ still knows: the highlights of the newest draft, and the last plan used for each key.
+function savedDrafts(root) {
+  const dir = path.join(root, 'output', 'highlights');
+  const read = (file) => {
+    try { return JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8')); } catch { return null; }
+  };
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { /* no drafts yet */ }
+  const stamp = (f) => f.replace(/^pictures-/, '');
+  files.sort((a, b) => (stamp(a) < stamp(b) ? -1 : 1));
+  const draft = read(files.filter((f) => !f.startsWith('pictures-')).pop() || '');
+  return {
+    highlights: (draft && Array.isArray(draft.highlights) && draft.highlights) || [],
+    plans: Object.assign({}, ...files.map((f) => read(path.join(f.slice(0, -5), 'plans.json'))))
+  };
+}
+
+// Saves the draft and its pictures to output/highlights/ first, so a failed upload never costs another run, then sends them to
+// Azure. The pictures go first: the admin may import the draft as soon as it is there.
+async function sendPortfolioDraft(context, { root, repo, slug, site, az, draft, taken }) {
+  const isRetake = draft.mode === 'pictures';
+  const name = portfolio.draftBlobName(repo, new Date(), isRetake ? 'pictures-' : '');
+  const folder = name.slice(0, -5);
+  const results = [...taken.results.values()];
+  const pictures = results.flatMap((r) => r.files);
   const content = JSON.stringify(draft, null, 2) + '\n';
   const file = path.join(root, 'output', 'highlights', path.basename(name));
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(path.join(path.dirname(file), '.gitignore'), '*\n', 'utf8'); // nobody has reviewed these yet, and not every repository ignores output/
     fs.writeFileSync(file, content, 'utf8');
+    if (results.length) {
+      const dir = file.slice(0, -5);
+      fs.mkdirSync(dir, { recursive: true });
+      for (const f of pictures) fs.writeFileSync(path.join(dir, f.name), f.content);
+      const plans = Object.fromEntries([...taken.results].filter(([, r]) => r.plan).map(([key, r]) => [key, r.plan]));
+      fs.writeFileSync(path.join(dir, 'plans.json'), JSON.stringify(plans, null, 2) + '\n', 'utf8'); // for a retake
+    }
   } catch (err) {
     log(`PortfolioHighlights: could not save ${file}: ${err.message}`);
     await openUntitled(content, 'json');
   }
-  const count = `${draft.highlights.length} highlight(s) and ${draft.milestones.length} milestone(s)`;
+  const shown = draft.highlights.filter((h) => h.pictures && h.pictures.after).length;
+  const count = isRetake ? 'new pictures' : `${draft.highlights.length} highlight(s), ${shown} with pictures, and ${draft.milestones.length} milestone(s)`;
   for (;;) {
     try {
       await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'DevAssist: sending the draft to Azure…' }, async () => {
         const target = azureTarget(az.accountUrl, az.tenantId);
         await azure.createContainer(target, portfolio.DRAFT_CONTAINER); // private; does nothing when it exists
+        await portfolio.pool(pictures, 4, (f) => azure.uploadBlob({ target, container: portfolio.DRAFT_CONTAINER, name: `${folder}/${f.name}`, content: f.content, overwrite: true, contentType: 'image/webp' }));
         await azure.uploadBlob({ target, container: portfolio.DRAFT_CONTAINER, name, content, overwrite: true, contentType: 'application/json' });
       });
       break;
@@ -1209,10 +1385,10 @@ async function sendPortfolioDraft(context, { root, repo, slug, site, az, draft }
       if (pick !== 'Try again') return;
     }
   }
-  await savePortfolioRepo(context, repo, { slug, toVersion: draft.toVersion });
+  if (!isRetake) await savePortfolioRepo(context, repo, { slug, toVersion: draft.toVersion });
   log(`PortfolioHighlights: sent ${count} for ${slug} as ${name}.`);
   // Not awaited: a toast with a button only resolves when it is dismissed
-  vscode.window.showInformationMessage(`DevAssist: sent ${count} for ${slug}. Import them on the project's Highlights tab.`, 'Open admin', 'Show draft').then(async (pick) => {
+  vscode.window.showInformationMessage(`DevAssist: sent ${count} for ${slug}. Import them on the project's Highlights tab.${taken.note ? ` No pictures: ${taken.note}` : ''}${results[0] && results[0].doubt ? ` The model was not sure about them: ${results[0].doubt}` : ''}`, 'Open admin', 'Show draft').then(async (pick) => {
     if (pick === 'Open admin') vscode.env.openExternal(vscode.Uri.parse(`${site}/admin`));
     else if (pick) await openUntitled(content, 'json');
   });
@@ -1225,6 +1401,17 @@ async function remindPortfolio(context, repo, tag) {
   const pick = await vscode.window.showInformationMessage(`DevAssist: ${tag} is out. Look for portfolio highlights in it?`, 'Draft highlights', "Don't ask for this repository");
   if (pick === 'Draft highlights') await vscode.commands.executeCommand('devAssist.draftHighlights');
   else if (pick) await savePortfolioRepo(context, repo, { ...entry, off: true });
+}
+
+// Runs one portfolio job at a time.
+async function onePortfolioRun(task) {
+  if (portfolioRunning) return vscode.window.showWarningMessage('DevAssist: portfolio highlights are already being drafted.');
+  portfolioRunning = true;
+  try {
+    return await task();
+  } finally {
+    portfolioRunning = false;
+  }
 }
 
 async function runPreset(context, presetsDir, preset, selection, versionOverride, root) {
@@ -1240,13 +1427,7 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
     return runProfilePreset(context, presetText, preset, ai, root);
   }
   if (isPreset(preset.id, PORTFOLIO_PRESET)) {
-    if (portfolioRunning) return vscode.window.showWarningMessage('DevAssist: portfolio highlights are already being drafted.');
-    portfolioRunning = true;
-    try {
-      return await runPortfolioPreset(context, presetText, preset, ai, root);
-    } finally {
-      portfolioRunning = false;
-    }
+    return onePortfolioRun(() => runPortfolioPreset(context, presetText, preset, ai, root));
   }
   const isCreateReadme = isPreset(preset.id, CREATE_README_PRESET);
   const isUpdateReadme = isPreset(preset.id, README_PRESET);
@@ -2406,6 +2587,13 @@ function activate(context) {
       const preset = listPresets(sidebar.presetsDir).find((p) => isPreset(p.id, PORTFOLIO_PRESET));
       if (preset) await runPreset(context, sidebar.presetsDir, preset, '', '', await activeRepo(context));
       else vscode.window.showErrorMessage('DevAssist: the PortfolioHighlights preset is missing.');
+    }),
+    command('devAssist.retakePictures', async () => {
+      const preset = listPresets(sidebar.presetsDir).find((p) => isPreset(p.id, PORTFOLIO_PRESET));
+      if (!preset) return vscode.window.showErrorMessage('DevAssist: the PortfolioHighlights preset is missing.');
+      const ai = await readyAi(context, preset);
+      const presetText = fs.readFileSync(path.join(sidebar.presetsDir, preset.id), 'utf8');
+      if (ai) await onePortfolioRun(async () => retakePictures(context, presetText, ai, await activeRepo(context)));
     }),
     command('devAssist.inspectNewFiles', async () => {
       await inspectNewFiles(context);
