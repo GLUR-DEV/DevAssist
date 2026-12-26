@@ -9,14 +9,16 @@ const { get } = require('./profile');
 const { git } = require('./git');
 const { pool } = require('./portfolio');
 const { SIZES, KEYS, launch, removeDir } = require('./browser');
+const { WIDTH, HEIGHT, readDiagram, readCheck, drawSide, readFonts } = require('./diagrams');
 
-// Before and after pictures for portfolio highlights. Old versions are copied out of git into a temporary folder and run
+// Before and after pictures for portfolio highlights. A change with nothing to see gets a diagram from `diagrams.js`. Old versions are copied out of git into a temporary folder and run
 // on this computer, the model says what to photograph from a fixed list of steps, and `browser.js` takes the pictures.
 // How to run a project is described in its .devassist/screenshots.json. The format is in the README.
 
 const SETUP_FILE = '.devassist/screenshots.json';
 const OUTLINE_MAX = 90; // lines per page
 const DIFF_MAX = 15 * 1024; // characters of code sent with each highlight
+const CHANGELOG_MAX = 12 * 1024;
 const DATA_MAX = 8 * 1024; // characters of each piece of data the pages load
 const DATA_TOTAL = 24 * 1024;
 const MAX_STEPS = 12;
@@ -32,6 +34,11 @@ const RATIO = 16 / 10;
 const FILE_MAX = 3 * 1024 * 1024; // the admin's limit
 const READY_TIMEOUT = 90 * 1000;
 const BUILD_TIMEOUT = 5 * 60 * 1000;
+// Shown to the person who reviews the draft, never published
+const DIAGRAM_NOTES = {
+  changelog: 'This diagram was made from the changelog only, because the code of this version could not be found. Check it carefully.',
+  guess: 'This diagram was made from the changelog and from code found by a text search. Check it carefully.'
+};
 const PHONE = /\b(phones?|mobile|narrow|small(er)? screens?|touch)\b/i;
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -258,11 +265,11 @@ function request(url, method, body) {
 
 /* --------------------------------- Plans -------------------------------- */
 // The model's plan, checked. Returns { value, problems } like the readers in portfolio.js.
-//   value: { show: false, reason } | { show: true, size, before: side | null, after: side }
+//   value: { show: false, visible, reason } | { show: true, size, before: side | null, after: side }
 //   side:  { page, apiDown, placeholder, steps, focus: { selector, text }, alt }
 function readPlan(json, { hasBefore, canFail }) {
   if (!isObject(json)) return { value: null, problems: ['It is not a valid JSON object.'] };
-  if (json.show !== true) return { value: { show: false, reason: line(json.reason).slice(0, REASON_MAX) || 'the change cannot be seen on screen.' }, problems: [] };
+  if (json.show !== true) return { value: { show: false, visible: json.visible === true, reason: line(json.reason).slice(0, REASON_MAX) || 'the change cannot be seen on screen.' }, problems: [] };
   const problems = [];
   const target = (name, v) => {
     const t = { selector: line(v && v.selector), text: line(v && v.text) };
@@ -326,15 +333,20 @@ function dataSection(loaded) {
   return out && `\n## Data the pages load\n${out}`;
 }
 
+const highlightSection = (job, before) =>
+  `\n## Highlight\nVersion: ${job.version}\nTitle: ${job.title}\nProblem: ${job.problem}\nFix: ${job.fix}\n${job.result ? `Result: ${job.result}\n` : ''}` +
+  `Before: ${before ? `the version before it${job.beforeVersion ? `, ${job.beforeVersion}` : ''}` : 'there is no earlier version, so "before" must be null'}\n`;
+
+const diffSection = (job) => (job.diff ? `\n## Code changes\n=====BEGIN DIFF=====\n${job.diff.slice(0, DIFF_MAX)}\n=====END DIFF=====\n` : '');
+
 function planPrompt(preset, job, setup, outlines, loaded) {
   const { before, after } = outlines;
   let out = `${preset}\n\n## Pages\n${setup.pages.map((p) => `- ${p.path}: ${p.about}`).join('\n')}\n` +
     `"apiDown" is ${setup.type === 'static' && Object.keys(setup.api).length ? 'available' : 'not available'}.\n` +
-    `${setup.sampleData ? 'The app is filled with made-up data.\n' : ''}` +
-    `\n## Highlight\nVersion: ${job.version}\nTitle: ${job.title}\nProblem: ${job.problem}\nFix: ${job.fix}\n${job.result ? `Result: ${job.result}\n` : ''}` +
-    `Before: ${before ? `the version before it${job.beforeVersion ? `, ${job.beforeVersion}` : ''}` : 'there is no earlier version, so "before" must be null'}\n`;
-  if (job.note) out += `\n## Asked for by the developer\n${job.note}\n`;
-  if (job.lastPlan) out += `\n## The plan of the pictures being replaced\n${JSON.stringify(job.lastPlan)}\n`;
+    (setup.sampleData ? 'The app is filled with made-up data.\n' : '') + highlightSection(job, before);
+  const asked = [job.kind === 'screenshot' && 'A picture of the app itself, not a diagram.', job.note].filter(Boolean).join('\n');
+  if (asked) out += `\n## Asked for by the developer\n${asked}\n`;
+  if (job.lastPlan && job.lastPlan.show) out += `\n## The plan of the pictures being replaced\n${JSON.stringify(job.lastPlan)}\n`;
   for (const [name, pages] of [['Before', before], ['After', after]]) {
     if (!pages) continue;
     out += `\n## ${name}: what is on each page\n`;
@@ -343,10 +355,24 @@ function planPrompt(preset, job, setup, outlines, loaded) {
       out += `\n### ${p.title}\n${same ? '(Exactly the same as before.)' : p.text}\n`;
     }
   }
-  out += dataSection(loaded);
-  if (job.diff) out += `\n## Code changes\n=====BEGIN DIFF=====\n${job.diff.slice(0, DIFF_MAX)}\n=====END DIFF=====\n`;
-  return `${out}\n## Your task now\nReply with the JSON object only.`;
+  return `${out}${dataSection(loaded)}${diffSection(job)}\n## Your task now\nReply with the JSON object only.`;
 }
+
+// `missing`: why no screenshot could be tried, or ''.
+function diagramContext(job, missing) {
+  const seen = job.kind === 'diagram' ? 'The developer asked for a diagram, so draw one.'
+    : missing ? 'Not known. Decide this first.' : 'No. This was already decided.';
+  let out = `\n\n## Can the change be seen on a screen?\n${seen}\n${highlightSection(job, !!job.beforeVersion)}`;
+  if (job.note) out += `\n## Asked for by the developer\n${job.note}\n`;
+  if (job.lastPlan && job.lastPlan.draw) out += `\n## The diagram being replaced\n${JSON.stringify(job.lastPlan)}\n`;
+  if (job.changelog) out += `\n## Changelog\n=====BEGIN CHANGELOG=====\n${job.changelog.slice(0, CHANGELOG_MAX)}\n=====END CHANGELOG=====\n`;
+  if (job.evidence === 'guess') out += '\nThese code changes were found by a text search. Use only what clearly belongs to the changelog.\n';
+  return `${out}${diffSection(job) || '\nThe code changes are not available. Use only what the changelog states.\n'}\n## Your task now\nReply with the JSON object only.`;
+}
+
+const checkPrompt = (preset, context, plan, problem, shown) =>
+  `${preset}\n\n## The diagram\n${JSON.stringify(plan)}\n\n## Result\n${problem ? `It can't be used: ${problem}` : 'It was drawn, and all text fits.'}\n` +
+  `${shown.length ? `Attached, in this order: ${shown.join(', ')}.` : 'No pictures are attached.'}\n\n## What it was made from${context}`;
 
 const lookPrompt = (preset, context, plan, problem, shown) =>
   `${preset}\n\n## The plan that was used\n${JSON.stringify(plan)}\n\n## Result\n${problem ? `It failed: ${problem}` : 'The pictures were taken.'}\n` +
@@ -372,12 +398,14 @@ function cropsFor(rects, size) {
 
 const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 
-// Takes the pictures of every job. `jobs`: [{ key, title, version, beforeVersion, problem, fix, result, diff, note, lastPlan,
-// after, before, retake }], where after and before are commits ('' = none). `ask(prompt, read, images)` sends a prompt and returns the
-// checked reply. `look`: whether the model can see pictures. Returns a Map of key -> { pictures, files, plan } for the draft.
+// Takes the pictures of every job. `jobs`: [{ key, title, version, beforeVersion, problem, fix, result, changelog, diff, evidence,
+// note, lastPlan, after, before, retake, kind }], where after and before are commits ('' = none), evidence is 'code', 'guess' or
+// 'changelog', and kind is 'screenshot', 'diagram' or '' to decide here. `setup` is null when the app can't be run, and `noSetup`
+// says why. `ask(prompt, read, images)` sends a prompt and returns the checked reply. `look`: whether the model can see
+// pictures. Returns a Map of key -> { pictures, files, plan } for the draft. Diagrams also have `diagram: true`.
 // One highlight that fails never stops the others: it gets a note that says why. A retake was asked for by the person, so
 // pictures the model is not happy with are still returned, with its `doubt`.
-async function takePictures({ root, setup, browserPath, jobs, prompts, ask, look, token, report, log }) {
+async function takePictures({ root, setup, noSetup, browserPath, jobs, prompts, ask, look, token, report, log }) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'devassist-pictures-'));
   const cache = new Map();
   const versions = new Map(); // commit -> promise of its folder
@@ -495,21 +523,43 @@ async function takePictures({ root, setup, browserPath, jobs, prompts, ask, look
     };
   };
 
+  const none = (job, note, plan) => {
+    log(`Pictures: "${job.title}": none. ${note}`);
+    return { pictures: { before: null, after: null, sampleData: false, note: `No picture: ${note}`.slice(0, REASON_MAX) }, files: [], plan };
+  };
+
+  // A screenshot when the change can be seen, else a diagram.
   const picture = async (job, index) => {
-    const none = (note, plan) => log(`Pictures: "${job.title}": none. ${note}`) || ({ pictures: { before: null, after: null, sampleData: false, note: `No picture: ${note}`.slice(0, REASON_MAX) }, files: [], plan });
-    if (!job.after) return none('the code of this version could not be found.');
+    let missing = !setup ? noSetup : !job.after ? 'the code of this version could not be found.' : '';
+    if (job.kind !== 'diagram' && !missing) {
+      const result = await photograph(job, index);
+      if (job.kind === 'screenshot' || (!result.unseen && !result.unopened)) return result;
+      missing = result.unopened || '';
+    }
+    return job.kind === 'screenshot' ? none(job, missing) : diagram(job, index, missing);
+  };
+
+  // The result has `unseen` when there is nothing to see, and `unopened` with the reason when the app did not run.
+  const photograph = async (job, index) => {
     const options = { hasBefore: !!job.before, canFail: setup.type === 'static' && Object.keys(setup.api).length > 0 };
     const sizes = PHONE.test(`${job.title} ${job.problem} ${job.fix} ${job.note || ''}`) ? ['desktop', 'phone'] : ['desktop'];
-    const [before, after] = await Promise.all([job.before ? outlinesOf(job.before, sizes) : null, outlinesOf(job.after, sizes)]);
+    let before;
+    let after;
+    try {
+      [before, after] = await Promise.all([job.before ? outlinesOf(job.before, sizes) : null, outlinesOf(job.after, sizes)]);
+    } catch (err) {
+      check();
+      return { ...none(job, err.message), unopened: err.message };
+    }
     check();
     const loaded = setup.type === 'app' ? setup.requests.map((r) => ({ name: r.path, text: JSON.stringify(r.body) || '' }))
       : await Promise.all([...cache].map(async ([url, reply]) => { const r = await reply.catch(() => null); return { name: new URL(url).pathname, text: r && r.status === 200 ? r.body : '' }; }));
     const context = planPrompt('', job, setup, { before, after }, loaded.filter((d) => d.text));
     let plan = await ask(prompts.plan + context, (json) => readPlan(json, options));
-    if (!plan.show) return none(plan.reason);
+    if (!plan.show) return { ...none(job, plan.reason), unseen: !plan.visible };
     let problem = '';
     let usable = null; // the last pictures that passed the automatic checks
-    const giveUp = (note) => (job.retake && usable ? { ...finished(job, index, usable.plan, usable.sides), doubt: note } : none(note, plan));
+    const giveUp = (note) => (job.retake && usable ? { ...finished(job, index, usable.plan, usable.sides), doubt: note } : none(job, note, plan));
     for (let i = 0; i < MAX_TRIES; i++) {
       check();
       const shot = await attempt(job, plan);
@@ -535,8 +585,47 @@ async function takePictures({ root, setup, browserPath, jobs, prompts, ask, look
     return giveUp(problem);
   };
 
+  // Both sides of a diagram, drawn: { sides, problem, images }
+  const drawBoth = async (plan) => {
+    const names = ['before', 'after'].filter((n) => plan[n]);
+    const drawn = await Promise.all(names.map((n) => browser.draw(drawSide(n, plan[n]), readFonts())));
+    const crop = { x: 0, y: 0, width: WIDTH, height: HEIGHT };
+    const cut = await browser.work(drawn.map((d) => ({ png: d.png, crop })), { cardWidth: CARD_WIDTH, lookWidth: LOOK_WIDTH });
+    const tooLong = drawn.flatMap((d) => d.tooLong);
+    return {
+      problem: tooLong.length ? `these texts do not fit in their boxes, so shorten them: ${tooLong.map((t) => `"${t}"`).join(', ')}.` : '',
+      images: cut.sides.map((s) => s.look[0]), shown: names.map((n) => `the "${n}" diagram`),
+      sides: names.map((name, i) => ({ name, card: Buffer.from(cut.sides[i].card, 'base64'), full: null }))
+    };
+  };
+
+  const diagram = async (job, index, missing) => {
+    const options = { hasBefore: !!job.beforeVersion };
+    const context = diagramContext(job, missing);
+    let plan = await ask(prompts.describe + context, (json) => readDiagram(json, options));
+    if (!plan.draw) return none(job, plan.visible && missing ? `the change can be seen on screen, but ${missing}` : plan.reason || 'a diagram would not make this change clearer.');
+    let problem = '';
+    let usable = null;
+    for (let i = 0; i < MAX_TRIES; i++) {
+      check();
+      const drawn = await drawBoth(plan);
+      problem = drawn.problem;
+      if (!problem) usable = { plan, sides: drawn.sides };
+      else if (i === MAX_TRIES - 1) break;
+      const verdict = await ask(checkPrompt(prompts.check, context, plan, problem, look ? drawn.shown : []), (json) => readCheck(json, options), look ? drawn.images : []);
+      if (verdict.ok && !problem) return finished(job, index, plan, drawn.sides);
+      problem = problem || verdict.problem;
+      log(`Pictures: "${job.title}", diagram ${i + 1}: ${problem}`);
+      if (!verdict.diagram) break;
+      if (!verdict.diagram.draw) { problem = verdict.diagram.reason || problem; break; }
+      plan = verdict.diagram;
+    }
+    return job.retake && usable ? { ...finished(job, index, usable.plan, usable.sides), doubt: problem } : none(job, `the diagram was not good enough: ${problem}`, plan);
+  };
+
   const finished = (job, index, plan, sides) => {
-    const pictures = { before: null, after: null, sampleData: setup.sampleData, note: null };
+    const isDiagram = !!plan.draw;
+    const pictures = { before: null, after: null, sampleData: !isDiagram && setup.sampleData, note: isDiagram ? DIAGRAM_NOTES[job.evidence] || null : null };
     const files = [];
     for (const { name, card, full } of sides) {
       const item = { card: `${index + 1}-${name}.webp`, full: null, alt: plan[name].alt };
@@ -548,11 +637,11 @@ async function takePictures({ root, setup, browserPath, jobs, prompts, ask, look
       }
       pictures[name] = item;
     }
-    return { pictures, files, plan };
+    return { pictures, files, plan, diagram: isDiagram };
   };
 
   try {
-    browser = await launch(browserPath, setup.hosts);
+    browser = await launch(browserPath, setup ? setup.hosts : []);
     let done = 0;
     const queue = jobs.map((job, index) => ({ job, index }));
     const worker = async () => {
@@ -564,15 +653,14 @@ async function takePictures({ root, setup, browserPath, jobs, prompts, ask, look
           result = await picture(job, index);
         } catch (err) {
           check();
-          log(`Pictures: "${job.title}": ${err.message}`);
-          result = { pictures: { before: null, after: null, sampleData: false, note: `No picture: ${err.message}`.slice(0, REASON_MAX) }, files: [] };
+          result = none(job, err.message);
         }
         results.set(job.key, result);
         report(`${++done} of ${jobs.length} done`);
       }
     };
     report(`0 of ${jobs.length} done`);
-    await Promise.all(Array.from({ length: Math.min(setup.type === 'app' ? 1 : 3, jobs.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(setup && setup.type === 'app' ? 1 : 3, jobs.length) }, worker));
     return results;
   } finally {
     onCancel.dispose();

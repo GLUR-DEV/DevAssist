@@ -1212,11 +1212,11 @@ async function runPortfolioPreset(context, presetText, preset, ai, root) {
     }
     draft = portfolio.buildDraft({ repo, mode: isAddition ? 'changes' : 'fresh', logs, highlights, milestones: picks.milestones, suggestions: picks.suggestions, releases, commits });
 
-    // 3. Photograph each one before and after its change
+    // 3. Photograph each one before and after its change, or draw it when there is nothing to see
     if (draft.highlights.length) {
-      taken = await takePortfolioPictures(context, ai, root, step, draft.highlights.map((h) => pictureJob(h, sources.get(h.version), data.versions)));
+      taken = await takePortfolioPictures(context, ai, root, step, draft.highlights.map((h) => pictureJob(h, sources.get(h.version), data.versions, logs.find((l) => l.version === h.version).text)));
       if (taken.cancelled) {
-        const pick = await vscode.window.showWarningMessage('DevAssist: taking pictures was cancelled. The text of the draft is ready.', { modal: true }, 'Send without pictures');
+        const pick = await vscode.window.showWarningMessage('DevAssist: making pictures was cancelled. The text of the draft is ready.', { modal: true }, 'Send without pictures');
         if (!pick) return;
       }
       for (const h of draft.highlights) {
@@ -1233,16 +1233,43 @@ async function runPortfolioPreset(context, presetText, preset, ai, root) {
 }
 
 // What screenshots.js needs to know about one highlight. `source` comes from versionSources.
-function pictureJob(h, source, versions) {
+function pictureJob(h, source, versions, changelog) {
   const beforeVersion = portfolio.newest(versions.filter((v) => portfolio.compareVersions(v, h.version) < 0));
   return {
-    key: h.key, title: h.title, version: h.version, problem: h.problem, fix: h.fix, result: h.result, diff: portfolio.trimDiff(source.text),
+    key: h.key, title: h.title, version: h.version, problem: h.problem, fix: h.fix, result: h.result, changelog, diff: portfolio.trimDiff(source.text),
+    evidence: !source.text ? 'changelog' : source.guessed && !source.link ? 'guess' : 'code',
     beforeVersion, after: source.after, before: beforeVersion ? source.before : ''
   };
 }
 
-// Takes the pictures of `jobs`. Resolves { results: Map of key -> { pictures, files, plan } }, with `note` when none could be
-// taken at all, or `cancelled`. It never throws: a draft without pictures is still worth sending.
+// The set-up for running the app: { setup }, or { setup: null, noSetup } with the reason when it can't be run.
+async function pictureSetup(context, root) {
+  const none = (noSetup) => {
+    log(`PortfolioHighlights: no screenshots: ${noSetup}`);
+    return { setup: null, noSetup };
+  };
+  let setup;
+  try {
+    setup = screenshots.readSetup(root);
+  } catch (err) {
+    return none(err.message);
+  }
+  if (!setup) return none(`this repository has no ${screenshots.SETUP_FILE} yet.`);
+  if (!setup.commands) return { setup };
+  const allowed = context.globalState.get(PICTURE_COMMANDS_KEY, {}) || {};
+  const hash = screenshots.setupHash(root);
+  if (allowed[root] === hash) return { setup };
+  const pick = await vscode.window.showWarningMessage('DevAssist: run these commands in copies of old versions to take pictures?', {
+    modal: true, detail: `${setup.commands}\n\nThey come from ${screenshots.SETUP_FILE}. You are asked again when that folder changes.`
+  }, 'Run');
+  if (pick !== 'Run') return none('running the app was not allowed.');
+  await context.globalState.update(PICTURE_COMMANDS_KEY, { ...allowed, [root]: hash });
+  return { setup };
+}
+
+// Takes or draws the pictures of `jobs`. Resolves { results: Map of key -> { pictures, files, plan, diagram } }, with `noSetup`
+// when only diagrams could be made, `note` when nothing could, or `cancelled`. It never throws: a draft without pictures is
+// still worth sending.
 async function takePortfolioPictures(context, ai, root, prompts, jobs) {
   const none = (note) => {
     log(`PortfolioHighlights: no pictures: ${note}`);
@@ -1250,22 +1277,10 @@ async function takePortfolioPictures(context, ai, root, prompts, jobs) {
   };
   let cancelled = false;
   try {
-    const setup = screenshots.readSetup(root);
-    if (!setup) return none(`this repository has no ${screenshots.SETUP_FILE} yet.`);
     const browserPath = findBrowser();
     if (!browserPath) return none('Chrome or Edge is needed, and neither was found.');
-    if (setup.commands) {
-      const allowed = context.globalState.get(PICTURE_COMMANDS_KEY, {}) || {};
-      const hash = screenshots.setupHash(root);
-      if (allowed[root] !== hash) {
-        const pick = await vscode.window.showWarningMessage('DevAssist: run these commands in copies of old versions to take pictures?', {
-          modal: true, detail: `${setup.commands}\n\nThey come from ${screenshots.SETUP_FILE}. You are asked again when that folder changes.`
-        }, 'Run');
-        if (pick !== 'Run') return none('running the app was not allowed.');
-        await context.globalState.update(PICTURE_COMMANDS_KEY, { ...allowed, [root]: hash });
-      }
-    }
-    const results = await portfolioProgress(`taking pictures on ${ai.model}`, async (token, p) => {
+    const { setup, noSetup } = jobs.every((j) => j.kind === 'diagram') ? { setup: null, noSetup: '' } : await pictureSetup(context, root);
+    const results = await portfolioProgress(`making pictures on ${ai.model}`, async (token, p) => {
       token.onCancellationRequested(() => { cancelled = true; });
       const ask = async (prompt, read, images) => {
         const { value } = await askTwice(ai, prompt, (reply) => read(portfolio.parseReply(reply)), token, images);
@@ -1273,11 +1288,11 @@ async function takePortfolioPictures(context, ai, root, prompts, jobs) {
         return value;
       };
       return screenshots.takePictures({
-        root, setup, browserPath, jobs, prompts, ask, look: getProvider(ai.provider).type === 'claude-code', token, log,
+        root, setup, noSetup, browserPath, jobs, prompts, ask, look: getProvider(ai.provider).type === 'claude-code', token, log,
         report: (message) => p.report({ message })
       });
     });
-    return { results };
+    return { results, noSetup };
   } catch (err) {
     if (cancelled) return { results: new Map(), cancelled };
     return none(err.message);
@@ -1303,15 +1318,22 @@ async function retakePictures(context, presetText, ai, root) {
       title: `DevAssist: retake the pictures of which highlight of ${data.project.title}?`, placeHolder: 'The current pictures stay until you replace them in the admin', ignoreFocusOut: true
     });
     if (!pick) return;
+    const how = await vscode.window.showQuickPick([
+      { label: 'Automatic', detail: 'A screenshot when the change can be seen, otherwise a diagram', make: '' },
+      { label: 'Screenshot', detail: `Pictures of the app itself. Needs ${screenshots.SETUP_FILE}`, make: 'screenshot' },
+      { label: 'Diagram', detail: 'Up to four boxes that show what changed', make: 'diagram' }
+    ], { title: 'DevAssist: what kind of picture?', ignoreFocusOut: true });
+    if (!how) return;
     const note = await vscode.window.showInputBox({
-      title: 'DevAssist: what should be different?', prompt: 'Optional. For example: show the filter open, or use the phone size.', ignoreFocusOut: true
+      title: 'DevAssist: what should be different?', ignoreFocusOut: true,
+      prompt: how.make === 'diagram' ? 'Optional. For example: show where the message is stored.' : 'Optional. For example: show the filter open, or use the phone size.'
     });
     if (note === undefined) return;
     const { h } = pick;
     const [changes] = await portfolioProgress(`reading the changelog of v${h.version}`, (token) => portfolio.readChangelogs(site, slug, [h.version], token));
     if (!changes) return vscode.window.showWarningMessage(`DevAssist: the changelog of v${h.version} could not be read.`);
     const source = await (await versionSources(root, data.versions))(changes);
-    const job = { ...pictureJob(h, source, data.versions), note: note.trim().slice(0, 500), lastPlan: saved.plans[h.key], retake: true };
+    const job = { ...pictureJob(h, source, data.versions, changes.text), note: note.trim().slice(0, 500), lastPlan: saved.plans[h.key], retake: true, kind: how.make };
     const taken = await takePortfolioPictures(context, ai, root, portfolio.splitPreset(presetText), [job]);
     if (taken.cancelled) return;
     const result = taken.results.get(h.key);
@@ -1357,19 +1379,20 @@ async function sendPortfolioDraft(context, { root, repo, slug, site, az, draft, 
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(path.join(path.dirname(file), '.gitignore'), '*\n', 'utf8'); // nobody has reviewed these yet, and not every repository ignores output/
     fs.writeFileSync(file, content, 'utf8');
-    if (results.length) {
+    const plans = Object.fromEntries([...taken.results].filter(([, r]) => r.plan).map(([key, r]) => [key, r.plan]));
+    if (Object.keys(plans).length) { // everything with pictures has one
       const dir = file.slice(0, -5);
       fs.mkdirSync(dir, { recursive: true });
       for (const f of pictures) fs.writeFileSync(path.join(dir, f.name), f.content);
-      const plans = Object.fromEntries([...taken.results].filter(([, r]) => r.plan).map(([key, r]) => [key, r.plan]));
       fs.writeFileSync(path.join(dir, 'plans.json'), JSON.stringify(plans, null, 2) + '\n', 'utf8'); // for a retake
     }
   } catch (err) {
     log(`PortfolioHighlights: could not save ${file}: ${err.message}`);
     await openUntitled(content, 'json');
   }
-  const shown = draft.highlights.filter((h) => h.pictures && h.pictures.after).length;
-  const count = isRetake ? 'new pictures' : `${draft.highlights.length} highlight(s), ${shown} with pictures, and ${draft.milestones.length} milestone(s)`;
+  const diagrams = results.filter((r) => r.diagram).length;
+  const shots = results.filter((r) => r.pictures.after).length - diagrams;
+  const count = isRetake ? `a new ${diagrams ? 'diagram' : 'screenshot'}` : `${draft.highlights.length} highlight(s), ${shots} with screenshots, ${diagrams} with diagrams, and ${draft.milestones.length} milestone(s)`;
   for (;;) {
     try {
       await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'DevAssist: sending the draft to Azure…' }, async () => {
@@ -1388,7 +1411,7 @@ async function sendPortfolioDraft(context, { root, repo, slug, site, az, draft, 
   if (!isRetake) await savePortfolioRepo(context, repo, { slug, toVersion: draft.toVersion });
   log(`PortfolioHighlights: sent ${count} for ${slug} as ${name}.`);
   // Not awaited: a toast with a button only resolves when it is dismissed
-  vscode.window.showInformationMessage(`DevAssist: sent ${count} for ${slug}. Import them on the project's Highlights tab.${taken.note ? ` No pictures: ${taken.note}` : ''}${results[0] && results[0].doubt ? ` The model was not sure about them: ${results[0].doubt}` : ''}`, 'Open admin', 'Show draft').then(async (pick) => {
+  vscode.window.showInformationMessage(`DevAssist: sent ${count} for ${slug}. Import ${isRetake ? 'it' : 'them'} on the project's Highlights tab.${taken.note ? ` No pictures: ${taken.note}` : taken.noSetup && !isRetake ? ` No screenshots: ${taken.noSetup}` : ''}${results[0] && results[0].doubt ? ` The model was not sure about it: ${results[0].doubt}` : ''}`, 'Open admin', 'Show draft').then(async (pick) => {
     if (pick === 'Open admin') vscode.env.openExternal(vscode.Uri.parse(`${site}/admin`));
     else if (pick) await openUntitled(content, 'json');
   });

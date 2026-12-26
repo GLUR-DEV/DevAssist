@@ -242,6 +242,17 @@ async function workOnPictures({ sides, scale, cardWidth, lookWidth }) {
   return out;
 }
 
+// Puts an SVG in an empty page. Returns the texts that are wider than their data-right allows.
+async function drawInPage({ svg, fonts }) {
+  await Promise.all(fonts.map(async ({ family, weight, data }) => {
+    const bytes = Uint8Array.from(atob(data), (ch) => ch.charCodeAt(0));
+    document.fonts.add(await new FontFace(family, bytes, { weight }).load());
+  }));
+  document.body.style.margin = 0;
+  document.body.innerHTML = svg;
+  return [...document.querySelectorAll('[data-right]')].filter((t) => { const b = t.getBBox(); return b.x + b.width > Number(t.dataset.right); }).map((t) => t.textContent);
+}
+
 /* -------------------------------- Browser ------------------------------- */
 // Starts the browser. `hosts`: the web hosts pages may read from, besides this computer.
 async function launch(exe, hosts) {
@@ -310,6 +321,16 @@ async function launch(exe, hosts) {
   return {
     close,
     page: (origin, size) => openPage({ send, listeners, origin, hosts, size: SIZES[size] }),
+    // An SVG the size of the desktop screen as { png, tooLong }
+    async draw(svg, fonts) {
+      const page = await openPage({ send, listeners, origin: '', hosts: [], size: SIZES.desktop });
+      try {
+        const tooLong = await page.evaluate(drawInPage, { svg, fonts });
+        return { png: await page.screen(), tooLong };
+      } finally {
+        await page.close();
+      }
+    },
     async work(sides, options) {
       tool = tool || openPage({ send, listeners, origin: '', hosts: [], size: SIZES.desktop });
       return (await tool).evaluate(workOnPictures, { sides, scale: SCALE, ...options });
@@ -450,8 +471,10 @@ async function openPage({ send, listeners, origin, hosts, size }) {
     scrollBy: (s) => evaluate(({ y }) => { scrollBy({ top: y, behavior: 'instant' }); }, { y: s.pixels })
   };
 
+  const screen = async () => (await c('Page.captureScreenshot', { format: 'png' })).data;
+
   return {
-    evaluate, open,
+    evaluate, open, screen,
     async step(s) {
       if (hovering) await pointAway(); // a click must not leave its item lit up
       await STEPS[s.do](s);
@@ -465,7 +488,7 @@ async function openPage({ send, listeners, origin, hosts, size }) {
     async capture(target, pattern) {
       const { rect } = await find(target, 'center');
       const avoid = pattern ? await evaluate(textRects, { pattern }) : [];
-      return { png: (await c('Page.captureScreenshot', { format: 'png' })).data, rect, avoid };
+      return { png: await screen(), rect, avoid };
     },
     close: async () => {
       listeners.delete(sessionId);

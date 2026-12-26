@@ -6,7 +6,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 
 - **Presets**: click **Run** on `CommitMessage`, `Change&ReleaseLog`, `CreateReadme` or `UpdateReadme` to send its prompt, with a git diff or project files, to an AI provider.
 - **Profile README**: click **Run** on `CreateProfileReadme` or `UpdateProfileReadme` to design or correct the README on your GitHub profile.
-- **Portfolio highlights**: click **Run** on `PortfolioHighlights` to turn a project's changelogs into a draft of its best work for your portfolio website, with before and after pictures.
+- **Portfolio highlights**: click **Run** on `PortfolioHighlights` to turn a project's changelogs into a draft of its best work for your portfolio website, with before and after pictures or diagrams.
 - **Choice of provider**: use Google Gemini, Claude Code, OpenRouter, Groq, Mistral, GitHub Models or a custom OpenAI-compatible endpoint.
 - **Logs for all versions**: generate changelogs, release notes or both for every version in the repository's history.
 - **Multiple repositories**: when the workspace holds more than one git repository, pick which one DevAssist works on.
@@ -26,7 +26,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - Node.js and npm, to package the extension.
 - For the profile presets, a public GitHub profile with at least one public repository. No GitHub sign-in is needed.
 - To clean new files, Python 3.10 or later. No Python packages are needed.
-- For portfolio highlights, a website that offers `/api/projects`, `/api/technologies` and `/api/changelog`, as [Portfolio-Website](https://github.com/GLUR-DEV/Portfolio-Website) does, and the Azure upload requirements below. Pictures also need Chrome or Edge, and a set-up file in the project.
+- For portfolio highlights, a website that offers `/api/projects`, `/api/technologies` and `/api/changelog`, as [Portfolio-Website](https://github.com/GLUR-DEV/Portfolio-Website) does, and the Azure upload requirements below. Pictures also need Chrome or Edge, and screenshots need a set-up file in the project.
 - For releases, a GitHub `origin` remote and a GitHub account.
 - For Azure upload, a Microsoft account with access to a storage account and the Storage Blob Data Contributor role on it.
 
@@ -132,21 +132,24 @@ Run `PortfolioHighlights`, or **DevAssist: Draft Portfolio Highlights** from the
 2. Choose **Fresh draft** to look at every version, or **Changes only** to look at versions after your last draft or the newest approved highlight. **Changes only** is offered once the project has approved highlights and newer versions.
 3. The model picks up to 8 highlights and a timeline from the changelogs on your website and the GitHub release notes. It can also suggest project details, such as a summary.
 4. A second request sends the code changes of the chosen versions, so each highlight is checked against what was really changed. When no commit message names a version, DevAssist looks for the changelog's names in the commits of that day.
-5. When the project has a [picture set-up file](#highlight-pictures), each highlight is photographed before and after its change.
+5. Each highlight gets [pictures](#highlight-pictures): screenshots from before and after its change when it can be seen on screen, or a simple diagram when it can't.
 6. The draft is uploaded to the private `highlight-drafts` container in the storage account chosen under **Azure upload**. The container is created if needed. Uploading logs can stay off.
 
 Nothing is published. Import the draft on the project's **Highlights** tab in the website's admin, where you choose, edit and publish.
 
 - Versions, dates and links are added by DevAssist, not by the model. A highlight links to its GitHub release, or to the commit when there is no release and DevAssist is sure which one it is. Otherwise it has no link.
-- A reply with mistakes is sent back once for correction, so the text uses two to four requests. Pictures use one to four more for each highlight.
+- A reply with mistakes is sent back once for correction, so the text uses two to four requests. Pictures use one to six more for each highlight.
 - A copy of each draft is saved to `output/highlights/`, which git ignores. If the upload fails you can try again without another model run.
 - After **Auto releaselog** publishes a release, DevAssist offers to look for new highlights. **Don't ask for this repository** turns that off until you run the preset there again and pick another project.
 
 ### Highlight pictures
 
-DevAssist runs the version before a change and the version that made it on your computer, and takes the same picture in both. The model says what to show, looks at the result, and can correct its plan twice. You still review every picture in the admin.
+You review every picture in the admin before it is published. A highlight that gets none stays text only, with the reason beside it in the admin. The rest of the draft is not affected.
 
-- A change that cannot be seen, or that could not be photographed, stays text only. The reason is on the highlight in the admin. The rest of the draft is not affected.
+**Screenshots** are for changes that can be seen. DevAssist runs the version before a change and the version that made it on your computer, and takes the same picture in both. The model says what to show, looks at the result, and can correct its plan twice.
+
+- They need the set-up file described below. Without one, a change that can be seen stays text only.
+- A screenshot that does not work out is not replaced by a diagram.
 - Something brand new gets one picture without a "before".
 - Pictures use a 1280 x 800 screen, or 390 x 844 when the change is about phones.
 - The browser runs hidden with a new, empty profile. Pages can only reach the copy on your computer and the hosts you allow.
@@ -154,7 +157,14 @@ DevAssist runs the version before a change and the version that made it on your 
 - Your files, branch and staged changes are not touched. The copies are deleted afterwards. The pictures are kept in `output/highlights/`.
 - Only Claude Code can look at the pictures. With another provider only the automatic checks are done: blank, no visible change, or placeholder text.
 
-To replace the pictures of one highlight, run **DevAssist: Retake Highlight Pictures** and say what should be different. It lists the approved highlights and those of your last draft, if they were drafted with version 1.4.0 or later. Only the new pictures are sent, and the old ones stay until you import and publish. If the model is not happy with its last try, you still get it, with the reason.
+**Diagrams** are for changes with nothing to see. They work in every project, without a set-up file. The model describes two to four steps from the changelog and the code changes. DevAssist draws them, so all diagrams look the same, and the model checks the result up to three times.
+
+- What changed is marked "Old" in the before diagram and "New" in the after diagram.
+- Security work gets only an after diagram, which shows what is protected now.
+- When the code of a version can't be found, the diagram is made from the changelog, and a note in the admin asks you to check it.
+- The fonts are part of the extension, so nothing is downloaded.
+
+To replace the pictures of one highlight, run **DevAssist: Retake Highlight Pictures**, choose **Automatic**, **Screenshot** or **Diagram**, and say what should be different. It lists the approved highlights and those of your last draft, if they were drafted with version 1.4.0 or later. Only the new pictures are sent, and the old ones stay until you import and publish. If the model is not happy with its last try, you still get it, with the reason.
 
 **Set-up file.** Create `.devassist/screenshots.json` in the project. The file in your working folder is used for every old version. A website made of plain files:
 
@@ -313,6 +323,8 @@ Default models:
 - `profile.js`: public GitHub profile data, and the images for profile READMEs.
 - `portfolio.js`: the portfolio website's projects and changelogs, and the highlight drafts.
 - `screenshots.js`: runs old versions of a project and plans, takes and checks the highlight pictures.
+- `diagrams.js`: checks and draws the diagrams for changes with nothing to see.
+- `fonts/`: the fonts of the diagrams, [Bricolage Grotesque](https://github.com/ateliertriay/bricolage) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), under the SIL Open Font License.
 - `browser.js`: drives Chrome or Edge.
 - `azure.js`: Azure storage account lookup, containers and Blob Storage uploads.
 - `cleaner.js`: pre-commit hook setup and the link to the Python cleaner.

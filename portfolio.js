@@ -114,9 +114,9 @@ async function readReleases(repo, token) {
 
 /* -------------------------------- Prompts ------------------------------- */
 const splitPreset = (text) => {
-  const [pick, write, plan, look] = text.split(STEPS).map((s) => s.trim());
-  if (!look) throw new Error('the PortfolioHighlights preset needs the lines "===STEP 2===", "===STEP 3===" and "===STEP 4===".');
-  return { pick, write, plan, look };
+  const [pick, write, plan, look, describe, check] = text.split(STEPS).map((s) => s.trim());
+  if (!check) throw new Error('the PortfolioHighlights preset needs the lines "===STEP 2===" to "===STEP 6===".');
+  return { pick, write, plan, look, describe, check };
 };
 
 const skillsSection = (skills) => `## Skills on the website\n${skills.join(', ') || '(none)'}\n`;
