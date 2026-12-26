@@ -131,12 +131,12 @@ async function createContainer(target, name) {
   throw err;
 }
 
-// Uploads `content` as the blob `name` in `container`. Resolves 'uploaded', or 'exists' when the blob is
+// Uploads `content` as the blob `name` in `container`. A "/" in the name makes a folder. Resolves 'uploaded', or 'exists' when the blob is
 // already there and overwrite is off (nothing is changed). Throws on any other failure.
-async function uploadBlob({ target, container, name, content, overwrite }) {
-  const headers = { 'x-ms-blob-type': 'BlockBlob', 'content-type': 'text/markdown; charset=utf-8' };
+async function uploadBlob({ target, container, name, content, overwrite, contentType = 'text/markdown; charset=utf-8' }) {
+  const headers = { 'x-ms-blob-type': 'BlockBlob', 'content-type': contentType };
   if (!overwrite) headers['if-none-match'] = '*';
-  const res = await request(target, 'PUT', `/${encodeURIComponent(container)}/${encodeURIComponent(name)}`, headers, content);
+  const res = await request(target, 'PUT', `/${encodeURIComponent(container)}/${name.split('/').map(encodeURIComponent).join('/')}`, headers, content);
   if (res.status === 201) return 'uploaded';
   const err = errorFromResponse(res.status, res.body);
   if (!overwrite && (err.code === 'BlobAlreadyExists' || err.code === 'ConditionNotMet' || res.status === 412)) return 'exists';

@@ -6,6 +6,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 
 - **Presets**: click **Run** on `CommitMessage`, `Change&ReleaseLog`, `CreateReadme` or `UpdateReadme` to send its prompt, with a git diff or project files, to an AI provider.
 - **Profile README**: click **Run** on `CreateProfileReadme` or `UpdateProfileReadme` to design or correct the README on your GitHub profile.
+- **Portfolio highlights**: click **Run** on `PortfolioHighlights` to turn a project's changelogs into a draft of its best work for your portfolio website.
 - **Choice of provider**: use Google Gemini, Claude Code, OpenRouter, Groq, Mistral, GitHub Models or a custom OpenAI-compatible endpoint.
 - **Logs for all versions**: generate changelogs, release notes or both for every version in the repository's history.
 - **Multiple repositories**: when the workspace holds more than one git repository, pick which one DevAssist works on.
@@ -25,6 +26,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - Node.js and npm, to package the extension.
 - For the profile presets, a public GitHub profile with at least one public repository. No GitHub sign-in is needed.
 - To clean new files, Python 3.10 or later. No Python packages are needed.
+- For portfolio highlights, a website that offers `/api/projects`, `/api/technologies` and `/api/changelog`, as [Portfolio-Website](https://github.com/GLUR-DEV/Portfolio-Website) does, and the Azure upload requirements below.
 - For releases, a GitHub `origin` remote and a GitHub account.
 - For Azure upload, a Microsoft account with access to a storage account and the Storage Blob Data Contributor role on it.
 
@@ -82,6 +84,7 @@ The version comes from the override first. Otherwise a selected commit uses the 
 | `UpdateReadme` | Git diff (default), project files or both, plus the current README | Edits applied to the existing README. |
 | `CreateProfileReadme` | Public GitHub profile and the repositories you tick | A profile README and banner in `output/profile/`. |
 | `UpdateProfileReadme` | Public GitHub profile, repositories and live profile README | An edited copy of it in `output/profile/`. |
+| `PortfolioHighlights` | The project's published changelogs and release notes, then the code of the chosen versions | A draft for your portfolio website's admin. |
 
 ### Generate a changelog and release notes
 
@@ -120,6 +123,23 @@ The result is saved to `output/profile/` in the active repository. DevAssist ask
 The prompts use short tokens such as `{{skill: Python | python}}` and `{{card: ...}}`, which DevAssist turns into images with light and dark versions. They are SVG files saved in `assets` beside the README, so your profile does not depend on an outside badge service. While saving, DevAssist downloads the logos from the Simple Icons package on cdn.jsdelivr.net. A logo that cannot be found is replaced by letters. Generated images left over from an earlier draft are removed from the draft's `assets` folder.
 
 GitHub allows 60 requests an hour without signing in. A run uses two, plus one for each repository it reads in full.
+
+### Draft portfolio highlights
+
+Run `PortfolioHighlights`, or **DevAssist: Draft Portfolio Highlights** from the Command Palette. It works on the active repository. The **Git diff from** and **Version override** fields are not used.
+
+1. The first time, pick which project on your website the repository belongs to. The choice is remembered.
+2. Choose **Fresh draft** to look at every version, or **Changes only** to look at versions after your last draft or the newest approved highlight. **Changes only** is offered once the project has approved highlights and newer versions.
+3. The model picks up to 8 highlights and a timeline from the changelogs on your website and the GitHub release notes. It can also suggest project details, such as a summary.
+4. A second request sends the code changes of the chosen versions, so each highlight is checked against what was really changed. When no commit message names a version, DevAssist looks for the changelog's names in the commits of that day.
+5. The draft is uploaded to the private `highlight-drafts` container in the storage account chosen under **Azure upload**. The container is created if needed. Uploading logs can stay off.
+
+Nothing is published. Import the draft on the project's **Highlights** tab in the website's admin, where you choose, edit and publish.
+
+- Versions, dates and links are added by DevAssist, not by the model. A highlight links to its GitHub release, or to the commit when there is no release and DevAssist is sure which one it is. Otherwise it has no link.
+- A reply with mistakes is sent back once for correction, so a run uses two to four requests.
+- A copy of each draft is saved to `output/highlights/`, which git ignores. If the upload fails you can try again without another model run.
+- After **Auto releaselog** publishes a release, DevAssist offers to look for new highlights. **Don't ask for this repository** turns that off until you run the preset there again and pick another project.
 
 ### Tag and release on push
 
@@ -192,6 +212,7 @@ Change these in the DevAssist Settings form unless noted. API keys are kept in V
 | Clean new files before commit | Cleans hidden characters, image metadata or both, saved per repository | Off |
 | README location | README used by the README presets, saved per project | `README.md` |
 | GitHub username | Whose public profile the profile presets read | Owner of the repository's GitHub remote |
+| Portfolio website | Where `PortfolioHighlights` reads your projects and changelogs | `https://glursolutions.com` |
 | Send generated logs to Azure | Don't send, Changelogs, Release logs or Both | Don't send |
 | Storage account | Azure storage account to upload to, chosen after Microsoft sign-in | Empty |
 | Container | Destination container | Empty |
@@ -212,7 +233,7 @@ Default models:
 | GitHub Models | `openai/gpt-4o-mini` |
 | Custom | None |
 
-`CommitMessage` and `Change&ReleaseLog` use `haiku`. The four README presets use `sonnet`.
+`CommitMessage` and `Change&ReleaseLog` use `haiku`. The four README presets and `PortfolioHighlights` use `sonnet`.
 
 ## Development
 
@@ -229,6 +250,7 @@ Default models:
 - `git.js`: git diffs, versions, tags and file collection.
 - `github.js`: GitHub release creation.
 - `profile.js`: public GitHub profile data, and the images for profile READMEs.
+- `portfolio.js`: the portfolio website's projects and changelogs, and the highlight drafts.
 - `azure.js`: Azure storage account lookup, containers and Blob Storage uploads.
 - `cleaner.js`: pre-commit hook setup and the link to the Python cleaner.
 - `cleaner/`: the Python cleaner and its hook. `cleaner/vendor/` holds unmodified files from [watermarks-remover](https://github.com/guillaumemeyer/watermarks-remover), under the MIT license.

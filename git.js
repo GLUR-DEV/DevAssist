@@ -200,6 +200,11 @@ async function tagTarget(root, tag) {
   }
 }
 
+// True when a remote branch contains the commit, as far as the last fetch or push knows.
+async function isPushed(root, hash) {
+  return !!(await git(root, ['branch', '-r', '--contains', hash])).trim();
+}
+
 async function remoteHasTag(root, remote, tag) {
   return !!(await git(root, ['ls-remote', '--tags', remote, `refs/tags/${tag}`])).trim();
 }
@@ -317,6 +322,6 @@ async function changesSincePush(root) {
 module.exports = {
   git,
   findRepos, diffRange, changesSincePush, commitFiles, trackedFiles, readFileAt, hasLocalChanges, headHash, commitFile, pushBranch,
-  pushState, tagTarget, remoteHasTag, createAndPushTag,
+  pushState, tagTarget, isPushed, remoteHasTag, createAndPushTag,
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
 };

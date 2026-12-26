@@ -185,6 +185,10 @@ function getHtml(cspSource) {
       <input id="githubUser" type="text" spellcheck="false" placeholder="Owner of the repository's GitHub remote" />
       <span class="hint">Whose public profile CreateProfileReadme and UpdateProfileReadme read. Empty uses the owner of the active repository.</span>
     </label>
+    <label>Portfolio website
+      <input id="portfolioSite" type="text" spellcheck="false" placeholder="https://glursolutions.com" />
+      <span class="hint">Where PortfolioHighlights reads your projects and changelogs. Drafts go to the storage account chosen under Azure upload.</span>
+    </label>
     <div id="cleanRow" class="settings">
       <h3>Clean new files</h3>
       <label class="check"><input id="cleanOn" type="checkbox" /> Clean new files before commit
@@ -510,7 +514,7 @@ function getHtml(cspSource) {
       lbl.textContent = 'Attachments';
       actions.appendChild(lbl);
       var cfg = p.config || { attachments: ['none', 'diff', 'project', 'diff+project'], defaultAttachment: 'none' };
-      var attLabels = { none: 'None', diff: 'Git diff', project: 'Project files', 'diff+project': 'Git diff + project files', profile: 'GitHub profile' };
+      var attLabels = { none: 'None', diff: 'Git diff', project: 'Project files', 'diff+project': 'Git diff + project files', profile: 'GitHub profile', changelogs: 'Published changelogs' };
       var att = document.createElement('select');
       att.className = 'attach';
       att.title = 'What to send with this prompt';
@@ -732,6 +736,7 @@ function getHtml(cspSource) {
       releaseTitle: $('releaseTitle').value,
       readmePath: $('readmePath').value,
       githubUser: $('githubUser').value,
+      portfolioSite: $('portfolioSite').value,
       azure: {
         send: $('azureSend').value,
         accountUrl: az.url,
@@ -780,6 +785,7 @@ function getHtml(cspSource) {
       $('claudePath').value = msg.claudePath || '';
       $('readmePath').value = msg.readmePath || 'README.md';
       $('githubUser').value = msg.githubUser || '';
+      $('portfolioSite').value = msg.portfolioSite || '';
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
       $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';

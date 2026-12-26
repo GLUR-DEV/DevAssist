@@ -21,7 +21,7 @@ function get(url, token, hops = 3) {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && hops > 0) {
         res.resume();
         const next = new URL(res.headers.location, url);
-        if (next.protocol !== 'https:') return reject(new Error('GitHub redirected to an address that is not https.'));
+        if (next.protocol !== 'https:') return reject(new Error(`${new URL(url).hostname} redirected to an address that is not https.`));
         return resolve(get(next.href, token, hops - 1));
       }
       let body = '';
@@ -29,7 +29,7 @@ function get(url, token, hops = 3) {
       res.on('data', (c) => (body += c));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
     });
-    req.setTimeout(TIMEOUT, () => req.destroy(new Error('GitHub took too long to answer.')));
+    req.setTimeout(TIMEOUT, () => req.destroy(new Error(`${new URL(url).hostname} took too long to answer.`)));
     req.on('error', reject);
     if (token) token.onCancellationRequested(() => req.destroy(new Error('Cancelled.')));
   });
@@ -421,6 +421,6 @@ async function renderAssets(assets, token) {
 }
 
 module.exports = {
-  USER_RE, MAX_DETAILS, ASSET_FILE, fetchProfile, fetchDetails, profileFacts,
+  get, api, USER_RE, MAX_DETAILS, ASSET_FILE, fetchProfile, fetchDetails, profileFacts,
   expandTokens, collapseTokens, unknownLinks, renderAssets
 };

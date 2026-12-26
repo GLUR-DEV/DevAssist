@@ -1,0 +1,8 @@
+{
+  "attachments": [
+    "changelogs"
+  ],
+  "defaultAttachment": "changelogs",
+  "provider": "claude-code",
+  "model": "sonnet"
+}
