@@ -1267,7 +1267,7 @@ async function pictureSetup(context, root) {
   return { setup };
 }
 
-// Takes or draws the pictures of `jobs`. Resolves { results: Map of key -> { pictures, files, plan, diagram } }, with `noSetup`
+// Takes or draws the pictures of `jobs`. Resolves { results: Map of key -> { pictures, files, plan, diagram } } (rejected ones are in `pictures.unused`), with `noSetup`
 // when only diagrams could be made, `note` when nothing could, or `cancelled`. It never throws: a draft without pictures is
 // still worth sending.
 async function takePortfolioPictures(context, ai, root, prompts, jobs) {
@@ -1333,11 +1333,11 @@ async function retakePictures(context, presetText, ai, root) {
     const [changes] = await portfolioProgress(`reading the changelog of v${h.version}`, (token) => portfolio.readChangelogs(site, slug, [h.version], token));
     if (!changes) return vscode.window.showWarningMessage(`DevAssist: the changelog of v${h.version} could not be read.`);
     const source = await (await versionSources(root, data.versions))(changes);
-    const job = { ...pictureJob(h, source, data.versions, changes.text), note: note.trim().slice(0, 500), lastPlan: saved.plans[h.key], retake: true, kind: how.make };
+    const job = { ...pictureJob(h, source, data.versions, changes.text), note: note.trim().slice(0, 500), lastPlan: saved.plans[h.key], kind: how.make };
     const taken = await takePortfolioPictures(context, ai, root, portfolio.splitPreset(presetText), [job]);
     if (taken.cancelled) return;
     const result = taken.results.get(h.key);
-    if (!result || !result.pictures.after) {
+    if (!result || !(result.pictures.after || result.pictures.unused)) {
       const why = result ? result.pictures.note : `No picture: ${taken.note}`;
       return vscode.window.showWarningMessage(`DevAssist: nothing was sent. ${why}`);
     }
@@ -1392,7 +1392,9 @@ async function sendPortfolioDraft(context, { root, repo, slug, site, az, draft, 
   }
   const diagrams = results.filter((r) => r.diagram).length;
   const shots = results.filter((r) => r.pictures.after).length - diagrams;
-  const count = isRetake ? `a new ${diagrams ? 'diagram' : 'screenshot'}` : `${draft.highlights.length} highlight(s), ${shots} with screenshots, ${diagrams} with diagrams, and ${draft.milestones.length} milestone(s)`;
+  const unused = results.filter((r) => r.pictures.unused);
+  const count = !isRetake ? `${draft.highlights.length} highlight(s), ${shots} with screenshots, ${diagrams} with diagrams${unused.length ? `, ${unused.length} with unused pictures` : ''}, and ${draft.milestones.length} milestone(s)`
+    : unused.length ? 'a new picture (not used by default)' : `a new ${diagrams ? 'diagram' : 'screenshot'}`;
   for (;;) {
     try {
       await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'DevAssist: sending the draft to Azure…' }, async () => {
@@ -1411,7 +1413,7 @@ async function sendPortfolioDraft(context, { root, repo, slug, site, az, draft, 
   if (!isRetake) await savePortfolioRepo(context, repo, { slug, toVersion: draft.toVersion });
   log(`PortfolioHighlights: sent ${count} for ${slug} as ${name}.`);
   // Not awaited: a toast with a button only resolves when it is dismissed
-  vscode.window.showInformationMessage(`DevAssist: sent ${count} for ${slug}. Import ${isRetake ? 'it' : 'them'} on the project's Highlights tab.${taken.note ? ` No pictures: ${taken.note}` : taken.noSetup && !isRetake ? ` No screenshots: ${taken.noSetup}` : ''}${results[0] && results[0].doubt ? ` The model was not sure about it: ${results[0].doubt}` : ''}`, 'Open admin', 'Show draft').then(async (pick) => {
+  vscode.window.showInformationMessage(`DevAssist: sent ${count} for ${slug}. Import ${isRetake ? 'it' : 'them'} on the project's Highlights tab.${taken.note ? ` No pictures: ${taken.note}` : taken.noSetup && !isRetake ? ` No screenshots: ${taken.noSetup}` : ''}${!unused.length ? '' : isRetake ? ` The reason: ${unused[0].pictures.unused.reason}` : ' You decide there whether to use the unused ones.'}`, 'Open admin', 'Show draft').then(async (pick) => {
     if (pick === 'Open admin') vscode.env.openExternal(vscode.Uri.parse(`${site}/admin`));
     else if (pick) await openUntitled(content, 'json');
   });

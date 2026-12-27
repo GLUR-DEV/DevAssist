@@ -146,6 +146,8 @@ Nothing is published. Import the draft on the project's **Highlights** tab in th
 
 You review every picture in the admin before it is published. A highlight that gets none stays text only, with the reason beside it in the admin. The rest of the draft is not affected.
 
+Pictures that were made but are not good enough are sent too, marked as **not used**, with the reason: a screenshot with placeholder text in it, or a screenshot or diagram the model is not happy with. The highlight stays text only unless you choose them in the admin, which needs admin v1.12.0 or later. Blank pictures, and pairs that look the same, are never sent.
+
 **Screenshots** are for changes that can be seen. DevAssist runs the version before a change and the version that made it on your computer, and takes the same picture in both. The model says what to show, looks at the result, and can correct its plan twice.
 
 - They need the set-up file described below. Without one, a change that can be seen stays text only.
@@ -164,7 +166,7 @@ You review every picture in the admin before it is published. A highlight that g
 - When the code of a version can't be found, the diagram is made from the changelog, and a note in the admin asks you to check it.
 - The fonts are part of the extension, so nothing is downloaded.
 
-To replace the pictures of one highlight, run **DevAssist: Retake Highlight Pictures**, choose **Automatic**, **Screenshot** or **Diagram**, and say what should be different. It lists the approved highlights and those of your last draft, if they were drafted with version 1.4.0 or later. Only the new pictures are sent, and the old ones stay until you import and publish. If the model is not happy with its last try, you still get it, with the reason.
+To replace the pictures of one highlight, run **DevAssist: Retake Highlight Pictures**, choose **Automatic**, **Screenshot** or **Diagram**, and say what should be different. It lists the approved highlights and those of your last draft, if they were drafted with version 1.4.0 or later. Only the new pictures are sent, and the old ones stay until you import and publish. If the new pictures are not good enough, they are sent as not used, and the current ones stay unless you choose them.
 
 **Set-up file.** Create `.devassist/screenshots.json` in the project. The file in your working folder is used for every old version. A website made of plain files:
 

@@ -24,6 +24,7 @@ const DATA_TOTAL = 24 * 1024;
 const MAX_STEPS = 12;
 const MAX_TRIES = 3; // at a plan, each corrected by the model after looking at the last
 const REASON_MAX = 300;
+const NOT_CHECKED = 'the model did not finish checking it.';
 const ALT_MAX = 200;
 const FILLED_MIN = 0.012; // share of a picture's squares that have something in them. Less counts as blank
 const SAME_MAX = 0.002; // share of changed pixels in a pair. Less counts as no visible change
@@ -399,12 +400,12 @@ function cropsFor(rects, size) {
 const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 
 // Takes the pictures of every job. `jobs`: [{ key, title, version, beforeVersion, problem, fix, result, changelog, diff, evidence,
-// note, lastPlan, after, before, retake, kind }], where after and before are commits ('' = none), evidence is 'code', 'guess' or
+// note, lastPlan, after, before, kind }], where after and before are commits ('' = none), evidence is 'code', 'guess' or
 // 'changelog', and kind is 'screenshot', 'diagram' or '' to decide here. `setup` is null when the app can't be run, and `noSetup`
 // says why. `ask(prompt, read, images)` sends a prompt and returns the checked reply. `look`: whether the model can see
 // pictures. Returns a Map of key -> { pictures, files, plan } for the draft. Diagrams also have `diagram: true`.
-// One highlight that fails never stops the others: it gets a note that says why. A retake was asked for by the person, so
-// pictures the model is not happy with are still returned, with its `doubt`.
+// One highlight that fails never stops the others: it gets a note that says why. Real pictures that were not good enough
+// (placeholder text, or the model is not happy with them) are in `pictures.unused`: { before, after, sampleData, reason }.
 async function takePictures({ root, setup, noSetup, browserPath, jobs, prompts, ask, look, token, report, log }) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'devassist-pictures-'));
   const cache = new Map();
@@ -412,6 +413,7 @@ async function takePictures({ root, setup, noSetup, browserPath, jobs, prompts, 
   const outlines = new Map(); // commit + size -> promise of its pages
   const open = new Set(); // running versions, so all of them can be stopped
   const results = new Map();
+  const rejected = new Map(); // key -> { plan, sides, reason }: the last real pictures that are not good enough to use by default
   let browser;
   const check = () => { if (token.isCancellationRequested) throw new Error('Cancelled.'); };
   const stopAll = () => Promise.all([...open].map((v) => v.close()));
@@ -493,7 +495,7 @@ async function takePictures({ root, setup, noSetup, browserPath, jobs, prompts, 
     }
   };
 
-  // One try at a plan: { problem } or the finished pictures.
+  // One try at a plan: { problem }, with `sides` when it gave real pictures.
   const attempt = async (job, plan) => {
     const sides = [plan.before && ['before', job.before, plan.before], ['after', job.after, plan.after]].filter(Boolean);
     let shots;
@@ -509,38 +511,46 @@ async function takePictures({ root, setup, noSetup, browserPath, jobs, prompts, 
     const crops = cropsFor(shots.map((s) => s.rect), plan.size);
     const cut = await browser.work(shots.map((s, i) => ({ png: s.png, crop: crops[i] })), { cardWidth: CARD_WIDTH, lookWidth: LOOK_WIDTH });
     const problems = []; // [what is wrong, advice for the model]
+    const same = cut.different !== null && cut.different < SAME_MAX;
+    const isReal = !same && cut.sides.every((s) => s.filled >= FILLED_MIN);
     sides.forEach(([name], i) => {
       if (cut.sides[i].filled < FILLED_MIN) problems.push([`the "${name}" close-up is blank.`]);
       if (shots[i].avoid.some((r) => overlaps(r, crops[i]))) problems.push([`the "${name}" close-up shows placeholder text.`, ' Focus on something else.']);
     });
-    if (cut.different !== null && cut.different < SAME_MAX) problems.push(['the two close-ups look the same.']);
+    if (same) problems.push(['the two close-ups look the same.']);
     log(`Pictures: "${job.title}": filled ${cut.sides.map((s) => s.filled.toFixed(3)).join(' / ')}, changed ${cut.different === null ? 'n/a' : cut.different.toFixed(4)}.`);
     const names = sides.map(([name]) => name);
     return {
       problem: problems.map((p) => p.join('')).join(' '), short: problems.map(([what]) => what).join(' '),
       images: cut.sides.flatMap((s) => s.look), shown: names.flatMap((n) => [`the "${n}" close-up`, `the "${n}" whole screen`]),
-      sides: names.map((name, i) => ({ name, card: Buffer.from(cut.sides[i].card, 'base64'), full: shots[i].avoid.length ? null : Buffer.from(cut.sides[i].full, 'base64') }))
+      sides: isReal ? names.map((name, i) => ({ name, card: Buffer.from(cut.sides[i].card, 'base64'), full: Buffer.from(cut.sides[i].full, 'base64'), hasPlaceholder: shots[i].avoid.length > 0 })) : null
     };
   };
 
+  // No picture to use. Real ones that were not good enough go along as `unused`, for a person to decide.
   const none = (job, note, plan) => {
-    log(`Pictures: "${job.title}": none. ${note}`);
-    return { pictures: { before: null, after: null, sampleData: false, note: `No picture: ${note}`.slice(0, REASON_MAX) }, files: [], plan };
+    const last = rejected.get(job.key);
+    log(`Pictures: "${job.title}": none. ${note}${last ? ' The last ones are sent as unused.' : ''}`);
+    const pictures = { before: null, after: null, sampleData: false, note: `No picture: ${note}`.slice(0, REASON_MAX) };
+    if (!last) return { pictures, files: [], plan };
+    const { before, after, sampleData, note: caution, files } = pack(job, last.plan, last.sides, true);
+    pictures.unused = { before, after, sampleData, reason: [last.reason, caution].filter(Boolean).join(' ').slice(0, REASON_MAX) };
+    return { pictures, files, plan: plan || last.plan };
   };
 
   // A screenshot when the change can be seen, else a diagram.
-  const picture = async (job, index) => {
+  const picture = async (job) => {
     let missing = !setup ? noSetup : !job.after ? 'the code of this version could not be found.' : '';
     if (job.kind !== 'diagram' && !missing) {
-      const result = await photograph(job, index);
+      const result = await photograph(job);
       if (job.kind === 'screenshot' || (!result.unseen && !result.unopened)) return result;
       missing = result.unopened || '';
     }
-    return job.kind === 'screenshot' ? none(job, missing) : diagram(job, index, missing);
+    return job.kind === 'screenshot' ? none(job, missing) : diagram(job, missing);
   };
 
   // The result has `unseen` when there is nothing to see, and `unopened` with the reason when the app did not run.
-  const photograph = async (job, index) => {
+  const photograph = async (job) => {
     const options = { hasBefore: !!job.before, canFail: setup.type === 'static' && Object.keys(setup.api).length > 0 };
     const sizes = PHONE.test(`${job.title} ${job.problem} ${job.fix} ${job.note || ''}`) ? ['desktop', 'phone'] : ['desktop'];
     let before;
@@ -558,13 +568,11 @@ async function takePictures({ root, setup, noSetup, browserPath, jobs, prompts, 
     let plan = await ask(prompts.plan + context, (json) => readPlan(json, options));
     if (!plan.show) return { ...none(job, plan.reason), unseen: !plan.visible };
     let problem = '';
-    let usable = null; // the last pictures that passed the automatic checks
-    const giveUp = (note) => (job.retake && usable ? { ...finished(job, index, usable.plan, usable.sides), doubt: note } : none(job, note, plan));
     for (let i = 0; i < MAX_TRIES; i++) {
       check();
       const shot = await attempt(job, plan);
       problem = shot.short;
-      if (!problem) usable = { plan, sides: shot.sides };
+      if (shot.sides) rejected.set(job.key, { plan, sides: shot.sides, reason: problem || NOT_CHECKED });
       let next = null;
       if (look && !(problem && i === MAX_TRIES - 1)) { // the last try is only looked at when it worked
         const verdict = await ask(lookPrompt(prompts.look, context, plan, shot.problem, shot.shown), (json) => readLook(json, options), shot.images);
@@ -573,16 +581,17 @@ async function takePictures({ root, setup, noSetup, browserPath, jobs, prompts, 
           plan.after.alt = verdict.after || plan.after.alt;
         } else {
           problem = problem || verdict.problem || 'the pictures do not show the change.';
+          if (shot.sides) rejected.get(job.key).reason = problem;
           next = verdict.plan;
         }
       }
-      if (!problem) return finished(job, index, plan, shot.sides);
+      if (!problem) return finished(job, plan, shot.sides);
       log(`Pictures: "${job.title}", try ${i + 1}: ${problem}`);
       if (!next) break;
-      if (!next.show) return giveUp(next.reason);
+      if (!next.show) return none(job, next.reason, plan);
       plan = next;
     }
-    return giveUp(problem);
+    return none(job, problem, plan);
   };
 
   // Both sides of a diagram, drawn: { sides, problem, images }
@@ -599,58 +608,66 @@ async function takePictures({ root, setup, noSetup, browserPath, jobs, prompts, 
     };
   };
 
-  const diagram = async (job, index, missing) => {
+  const diagram = async (job, missing) => {
     const options = { hasBefore: !!job.beforeVersion };
     const context = diagramContext(job, missing);
     let plan = await ask(prompts.describe + context, (json) => readDiagram(json, options));
     if (!plan.draw) return none(job, plan.visible && missing ? `the change can be seen on screen, but ${missing}` : plan.reason || 'a diagram would not make this change clearer.');
     let problem = '';
-    let usable = null;
     for (let i = 0; i < MAX_TRIES; i++) {
       check();
       const drawn = await drawBoth(plan);
       problem = drawn.problem;
-      if (!problem) usable = { plan, sides: drawn.sides };
+      if (!problem) rejected.set(job.key, { plan, sides: drawn.sides, reason: NOT_CHECKED });
       else if (i === MAX_TRIES - 1) break;
       const verdict = await ask(checkPrompt(prompts.check, context, plan, problem, look ? drawn.shown : []), (json) => readCheck(json, options), look ? drawn.images : []);
-      if (verdict.ok && !problem) return finished(job, index, plan, drawn.sides);
+      if (verdict.ok && !problem) return finished(job, plan, drawn.sides);
+      if (!problem) rejected.get(job.key).reason = verdict.problem;
       problem = problem || verdict.problem;
       log(`Pictures: "${job.title}", diagram ${i + 1}: ${problem}`);
       if (!verdict.diagram) break;
       if (!verdict.diagram.draw) { problem = verdict.diagram.reason || problem; break; }
       plan = verdict.diagram;
     }
-    return job.retake && usable ? { ...finished(job, index, usable.plan, usable.sides), doubt: problem } : none(job, `the diagram was not good enough: ${problem}`, plan);
+    return none(job, `the diagram was not good enough: ${problem}`, plan);
   };
 
-  const finished = (job, index, plan, sides) => {
+  const finished = (job, plan, sides) => {
+    const { files, ...pictures } = pack(job, plan, sides, false);
+    return { pictures, files, plan, diagram: !!plan.draw };
+  };
+
+  // The pictures of a highlight as the draft describes them, with their files. A whole screen with placeholder text on it
+  // is only kept for unused pictures, which a person has to choose first.
+  const pack = (job, plan, sides, isUnused) => {
     const isDiagram = !!plan.draw;
-    const pictures = { before: null, after: null, sampleData: !isDiagram && setup.sampleData, note: isDiagram ? DIAGRAM_NOTES[job.evidence] || null : null };
+    const packed = { before: null, after: null, sampleData: !isDiagram && setup.sampleData, note: isDiagram ? DIAGRAM_NOTES[job.evidence] || null : null };
     const files = [];
-    for (const { name, card, full } of sides) {
-      const item = { card: `${index + 1}-${name}.webp`, full: null, alt: plan[name].alt };
+    for (const { name, card, full, hasPlaceholder } of sides) {
+      const file = `${jobs.indexOf(job) + 1}-${isUnused ? 'unused-' : ''}${name}`;
+      const item = { card: `${file}.webp`, full: null, alt: plan[name].alt };
       if (name === 'before') item.version = job.beforeVersion;
       files.push({ name: item.card, content: card });
-      if (full && full.length <= FILE_MAX) {
-        item.full = `${index + 1}-${name}-full.webp`;
+      if (full && full.length <= FILE_MAX && (isUnused || !hasPlaceholder)) {
+        item.full = `${file}-full.webp`;
         files.push({ name: item.full, content: full });
       }
-      pictures[name] = item;
+      packed[name] = item;
     }
-    return { pictures, files, plan, diagram: isDiagram };
+    return { ...packed, files };
   };
 
   try {
     browser = await launch(browserPath, setup ? setup.hosts : []);
     let done = 0;
-    const queue = jobs.map((job, index) => ({ job, index }));
+    const queue = [...jobs];
     const worker = async () => {
       while (queue.length) {
         check();
-        const { job, index } = queue.shift();
+        const job = queue.shift();
         let result;
         try {
-          result = await picture(job, index);
+          result = await picture(job);
         } catch (err) {
           check();
           result = none(job, err.message);
