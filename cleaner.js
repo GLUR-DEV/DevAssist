@@ -18,10 +18,13 @@ const BLOCK = [
 ].join('\n') + '\n';
 const BLOCK_RE = new RegExp(`${BLOCK_START}[\\s\\S]*?${BLOCK_END}\\r?\\n?`, 'g');
 
-function run(cmd, args, options) {
+function run(cmd, args, { input, ...options } = {}) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { windowsHide: true, maxBuffer: 64 * 1024 * 1024, ...options }, (err, stdout, stderr) =>
+    const child = execFile(cmd, args, { windowsHide: true, maxBuffer: 64 * 1024 * 1024, ...options }, (err, stdout, stderr) =>
       resolve({ ok: !err, stdout: String(stdout), stderr: String(stderr) }));
+    if (input === undefined) return;
+    child.stdin.on('error', () => {}); // it stopped before reading everything; its exit says why
+    child.stdin.end(input);
   });
 }
 
@@ -140,10 +143,22 @@ async function disable(root) {
 
 // Runs "inspect" or "clean" on the new files. Returns { total, changed, skipped, backup? } or throws.
 async function runCleaner(root, command) {
+  return runScript(command, { cwd: root });
+}
+
+// Cleans pictures in memory. `files`: [{ name, content }]. Returns the same list with `removed`: [{ what, count }], or throws.
+async function cleanPictures(files) {
+  const input = JSON.stringify(Object.fromEntries(files.map((f) => [f.name, f.content.toString('base64')])));
+  const { files: cleaned } = await runScript('pictures', { input });
+  if (!Array.isArray(cleaned) || cleaned.length !== files.length || cleaned.some((c, i) => c.name !== files[i].name || !c.content)) throw new Error('the cleaner did not return every picture.');
+  return cleaned.map((c) => ({ name: c.name, content: Buffer.from(c.content, 'base64'), removed: c.removed }));
+}
+
+async function runScript(command, options) {
   const python = await findPython();
   if (!python) throw new Error('Python 3.10 or later was not found.');
   const script = path.join(SOURCE, 'devassist_clean.py');
-  const r = await run(python.cmd, [...python.args, '-I', '-B', '-X', 'utf8', script, command], { cwd: root });
+  const r = await run(python.cmd, [...python.args, '-I', '-B', '-X', 'utf8', script, command], options);
   let result;
   try {
     result = JSON.parse(r.stdout);
@@ -154,4 +169,4 @@ async function runCleaner(root, command) {
   return result;
 }
 
-module.exports = { findPython, status, enable, disable, runCleaner, addBlock, removeBlock };
+module.exports = { findPython, status, enable, disable, runCleaner, cleanPictures, addBlock, removeBlock };

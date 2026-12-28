@@ -1292,10 +1292,28 @@ async function takePortfolioPictures(context, ai, root, prompts, jobs) {
         report: (message) => p.report({ message })
       });
     });
-    return { results, noSetup };
+    return { results, noSetup, notCleaned: await cleanPortfolioPictures(results) };
   } catch (err) {
     if (cancelled) return { results: new Map(), cancelled };
     return none(err.message);
+  }
+}
+
+// Runs new pictures through the file cleaner before they are saved or sent. They were redrawn by the browser, which leaves
+// out metadata, so this is a safety net: when it can't run, they are still sent. Returns why it could not, or ''.
+async function cleanPortfolioPictures(results) {
+  const files = [...results.values()].flatMap((r) => r.files);
+  if (!files.length) return '';
+  try {
+    const cleaned = await cleaner.cleanPictures(files);
+    files.forEach((f, i) => { f.content = cleaned[i].content; });
+    const changed = cleaned.filter((c) => c.removed.length);
+    log(`Pictures: ${files.length} went through the file cleaner. ${changed.length ? 'Removed:' : 'There was nothing to remove.'}`);
+    for (const c of changed) log(`  ${c.name}: ${c.removed.map((r) => `${r.what} ×${r.count}`).join(', ')}`);
+    return '';
+  } catch (err) {
+    log(`Pictures: they did not go through the file cleaner: ${err.message}`);
+    return err.message;
   }
 }
 
@@ -1413,7 +1431,7 @@ async function sendPortfolioDraft(context, { root, repo, slug, site, az, draft, 
   if (!isRetake) await savePortfolioRepo(context, repo, { slug, toVersion: draft.toVersion });
   log(`PortfolioHighlights: sent ${count} for ${slug} as ${name}.`);
   // Not awaited: a toast with a button only resolves when it is dismissed
-  vscode.window.showInformationMessage(`DevAssist: sent ${count} for ${slug}. Import ${isRetake ? 'it' : 'them'} on the project's Highlights tab.${taken.note ? ` No pictures: ${taken.note}` : taken.noSetup && !isRetake ? ` No screenshots: ${taken.noSetup}` : ''}${!unused.length ? '' : isRetake ? ` The reason: ${unused[0].pictures.unused.reason}` : ' You decide there whether to use the unused ones.'}`, 'Open admin', 'Show draft').then(async (pick) => {
+  vscode.window.showInformationMessage(`DevAssist: sent ${count} for ${slug}. Import ${isRetake ? 'it' : 'them'} on the project's Highlights tab.${taken.note ? ` No pictures: ${taken.note}` : taken.noSetup && !isRetake ? ` No screenshots: ${taken.noSetup}` : ''}${!unused.length ? '' : isRetake ? ` The reason: ${unused[0].pictures.unused.reason}` : ' You decide there whether to use the unused ones.'}${taken.notCleaned ? ` The pictures did not go through the file cleaner: ${taken.notCleaned}` : ''}`, 'Open admin', 'Show draft').then(async (pick) => {
     if (pick === 'Open admin') vscode.env.openExternal(vscode.Uri.parse(`${site}/admin`));
     else if (pick) await openUntitled(content, 'json');
   });

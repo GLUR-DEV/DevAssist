@@ -25,7 +25,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - For AI presets, Claude Code signed in to your account, or an API key for another provider. All presets default to Claude Code.
 - Node.js and npm, to package the extension.
 - For the profile presets, a public GitHub profile with at least one public repository. No GitHub sign-in is needed.
-- To clean new files, Python 3.10 or later. No Python packages are needed.
+- To clean new files and generated pictures, Python 3.10 or later. No Python packages are needed.
 - For portfolio highlights, a website that offers `/api/projects`, `/api/technologies` and `/api/changelog`, as [Portfolio-Website](https://github.com/GLUR-DEV/Portfolio-Website) does, and the Azure upload requirements below. Pictures also need Chrome or Edge, and screenshots need a set-up file in the project.
 - For releases, a GitHub `origin` remote and a GitHub account.
 - For Azure upload, a Microsoft account with access to a storage account and the Storage Blob Data Contributor role on it.
@@ -157,6 +157,7 @@ Pictures that were made but are not good enough are sent too, marked as **not us
 - The browser runs hidden with a new, empty profile. Pages can only reach the copy on your computer and the hosts you allow.
 - The model chooses from fixed steps (open, click, hover, type, press a key, scroll). DevAssist never runs code written by the model.
 - Your files, branch and staged changes are not touched. The copies are deleted afterwards. The pictures are kept in `output/highlights/`.
+- Before they are saved or sent, all pictures and diagrams go through the [file cleaner](#clean-new-files), which removes metadata such as EXIF, XMP and C2PA certificates. This does not depend on the **Clean new files** setting, but it needs Python. Without Python the pictures are still sent, and the message says that they were not cleaned.
 - Only Claude Code can look at the pictures. With another provider only the automatic checks are done: blank, no visible change, or placeholder text.
 
 **Diagrams** are for changes with nothing to see. They work in every project, without a set-up file. The model describes two to four steps from the changelog and the code changes. DevAssist draws them, so all diagrams look the same, and the model checks the result up to three times.

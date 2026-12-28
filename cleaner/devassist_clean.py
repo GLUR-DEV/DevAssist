@@ -5,6 +5,7 @@ Usage (run inside the repository):
   devassist_clean.py hook      pre-commit: clean the new files in this commit and re-stage them
   devassist_clean.py inspect   list what would be removed from new staged and untracked files (JSON)
   devassist_clean.py clean     clean new staged and untracked files (JSON)
+  devassist_clean.py pictures  clean the pictures on stdin, {name: base64}, and print them (JSON). Works anywhere
 
 "New" means not in the last commit. Everything is read and cleaned in memory first, so an error leaves every
 file as it was. Exit code 0 = done, 1 = failed (the hook then stops the commit).
@@ -12,6 +13,7 @@ file as it was. Exit code 0 = done, 1 = failed (the hook then stops the commit).
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -788,8 +790,31 @@ def summary(result: dict) -> list[str]:
     return lines
 
 
+def clean_pictures(pictures: dict[str, str]) -> dict:
+    """Clean pictures that DevAssist made itself. Nothing is read from or written to the disk."""
+    files = []
+    for name, content in pictures.items():
+        try:
+            data, removed = clean_bytes(base64.b64decode(content), name, {"text": False, "images": True})
+        except (CleanError, Skip) as e:
+            raise CleanError(f"{name}: {e}") from e
+        files.append({
+            "name": name,
+            "content": base64.b64encode(data).decode("ascii"),
+            "removed": [{"what": what, "count": count} for what, count in removed.items()],
+        })
+    return {"files": files}
+
+
 def main() -> int:
     command = sys.argv[1] if len(sys.argv) == 2 else ""
+    if command == "pictures":
+        try:
+            result = clean_pictures(json.load(sys.stdin))
+        except Exception as e:  # noqa: BLE001 - whatever went wrong, say so
+            result = {"error": str(e) or type(e).__name__}
+        print(json.dumps(result))
+        return 1 if result.get("error") else 0
     if command not in ("hook", "inspect", "clean"):
         print(__doc__, file=sys.stderr)
         return 2
