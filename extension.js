@@ -191,6 +191,9 @@ const AUTOTAG_KEY = 'devAssist.autoTag';
 const AUTORELEASE_KEY = 'devAssist.autoRelease';
 const RELEASE_TITLE_KEY = 'devAssist.releaseTitle'; // 'version' | 'commit'
 const RELEASE_TITLES = ['version', 'commit'];
+const SETTINGS_OPEN_KEY = 'devAssist.settingsOpen'; // { [group]: boolean }, the dropdowns left open in Settings
+const SETTINGS_GROUPS = ['ai', 'publishing', 'clean', 'azure'];
+const SETTINGS_TARGETS = [...SETTINGS_GROUPS, 'githubUser', 'portfolioSite']; // where "Open Settings" buttons can lead
 const apiKeySecret = (providerId) => `devAssist.apiKey.${providerId}`;
 const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'none' | 'diff' | 'project' | 'diff+project' }
 const LEGACY_VERSION_OVERRIDE_KEY = 'devAssist.versionOverride'; // pre-1.5.3, one value shared by every repository
@@ -456,19 +459,20 @@ function claudeExecutable(configured) {
   return findClaude(configured, ext ? ext.extensionPath : '');
 }
 
-// { exe, ok, text } describing whether Claude Code is installed and signed in.
+// { exe, ok, text, problem } describing whether Claude Code is installed and signed in. `problem` is a short form
+// of the text for the Settings header, when not ok.
 async function claudeStatus(configured) {
   const exe = claudeExecutable(configured);
   if (!exe) {
-    return { exe, ok: false, text: String(configured || '').trim() ? 'There is no file at that path.' : 'Claude Code was not found. Install it, or enter its path below.' };
+    return { exe, ok: false, problem: 'Not found', text: String(configured || '').trim() ? 'There is no file at that path.' : 'Claude Code was not found. Install it, or enter its path below.' };
   }
   try {
     const s = await authStatus(exe);
-    if (!s.loggedIn) return { exe, ok: false, text: 'Not signed in to Claude Code.' };
+    if (!s.loggedIn) return { exe, ok: false, problem: 'Sign in', text: 'Not signed in to Claude Code.' };
     const how = s.subscriptionType ? `${s.subscriptionType} subscription` : s.authMethod;
     return { exe, ok: true, text: `Signed in${how ? ` (${how})` : ''}.` };
   } catch (err) {
-    return { exe, ok: false, text: `Could not check the sign-in: ${err.message}` };
+    return { exe, ok: false, problem: 'Check failed', text: `Could not check the sign-in: ${err.message}` };
   }
 }
 
@@ -916,7 +920,7 @@ async function readyAi(context, preset) {
     if (!status.ok) {
       const pick = await vscode.window.showWarningMessage(`DevAssist: ${status.text}`, ...(status.exe ? ['Sign in', 'Open Settings'] : ['Open Settings']));
       if (pick === 'Sign in') claudeSignIn(context.globalState.get(CLAUDE_PATH_KEY, ''));
-      else if (pick) vscode.commands.executeCommand('devAssist.openSettings');
+      else if (pick) vscode.commands.executeCommand('devAssist.openSettings', 'ai');
       return null;
     }
     claudePath = status.exe;
@@ -924,7 +928,7 @@ async function readyAi(context, preset) {
   if ((!usesClaude && !apiKey) || !ai.model) {
     const what = !usesClaude && !apiKey ? `an API key for ${ai.providerLabel}` : `a model for ${ai.providerLabel}`;
     const pick = await vscode.window.showWarningMessage(`DevAssist: set ${what} first.`, 'Open Settings');
-    if (pick) vscode.commands.executeCommand('devAssist.openSettings');
+    if (pick) vscode.commands.executeCommand('devAssist.openSettings', 'ai');
     return null;
   }
   return { ...ai, apiKey, claudePath };
@@ -984,7 +988,7 @@ async function runProfilePreset(context, presetText, preset, ai, root) {
   const wanted = await profileUser(context, root);
   if (!profile.USER_RE.test(wanted)) {
     const pick = await vscode.window.showWarningMessage('DevAssist: enter your GitHub username in Settings to use the profile presets.', 'Open Settings');
-    if (pick) vscode.commands.executeCommand('devAssist.openSettings');
+    if (pick) vscode.commands.executeCommand('devAssist.openSettings', 'githubUser');
     return;
   }
   const progress = (title, task) => vscode.window.withProgress(
@@ -1114,7 +1118,7 @@ async function portfolioTarget(context, root) {
   if (site && az.accountUrl) return { repo, site, az };
   const what = site ? 'choose a storage account under Azure upload' : 'enter your portfolio website as a full https:// address';
   const pick = await vscode.window.showWarningMessage(`DevAssist: ${what} in Settings first.`, 'Open Settings');
-  if (pick) vscode.commands.executeCommand('devAssist.openSettings');
+  if (pick) vscode.commands.executeCommand('devAssist.openSettings', site ? 'azure' : 'portfolioSite');
   return null;
 }
 
@@ -1835,7 +1839,7 @@ async function uploadOutputs(context, filePaths) {
   } catch (err) {
     log(`Azure upload skipped: ${err.message}`);
     const pick = await vscode.window.showWarningMessage(`DevAssist: not sent to Azure — ${err.message}`, 'Open Settings');
-    if (pick) vscode.commands.executeCommand('devAssist.openSettings');
+    if (pick) vscode.commands.executeCommand('devAssist.openSettings', 'azure');
     return;
   }
 
@@ -2433,13 +2437,24 @@ class SidebarProvider {
     clearTimeout(this.gitTimer);
   }
 
-  async openSettings() {
+  // `target`: the group or field to go to, one of SETTINGS_TARGETS. Anything else (the gear button passes its own
+  // argument) starts at the top.
+  async openSettings(target) {
     // Make sure the sidebar is visible, then show the settings form inside it.
     await vscode.commands.executeCommand('devAssist.sidebar.focus');
     if (!this.view) return;
     const g = this.context.globalState;
     const root = await activeRepo(this.context);
-    const clean = root ? await cleaner.status(root).catch(() => null) : null;
+    let clean = null;
+    let cleanError = '';
+    if (root) {
+      try {
+        clean = await cleaner.status(root);
+      } catch (err) {
+        cleanError = err.message || 'unknown error';
+        log(`Clean new files could not be checked: ${cleanError}`);
+      }
+    }
     const keys = {};
     for (const p of PROVIDERS) keys[p.id] = (await this.context.secrets.get(apiKeySecret(p.id))) || '';
     this.view.webview.postMessage({
@@ -2455,7 +2470,9 @@ class SidebarProvider {
       portfolioSite: g.get(PORTFOLIO_SITE_KEY, ''),
       ...getAutomation(this.context),
       azure: getAzureSettings(this.context),
-      clean: clean ? { root, name: path.basename(root), on: clean.on, text: clean.text, images: clean.images } : null
+      clean: clean ? { root, name: path.basename(root), on: clean.on, text: clean.text, images: clean.images } : { failed: cleanError },
+      open: g.get(SETTINGS_OPEN_KEY, {}),
+      target: SETTINGS_TARGETS.includes(target) ? target : ''
     });
     if (!clean) return;
     const python = await cleaner.findPython();
@@ -2463,6 +2480,8 @@ class SidebarProvider {
     this.view.webview.postMessage({
       type: 'cleanStatus',
       ok: !!python && (!clean.on || clean.installed),
+      python: !!python,
+      installed: clean.installed,
       text: `${hook}. ${python ? `Python ${python.version} found.` : 'Python 3.10 or later was not found.'}`
     });
   }
@@ -2580,7 +2599,7 @@ class SidebarProvider {
           break;
         case 'claudeStatus': {
           const status = await claudeStatus(msg.path);
-          this.view.webview.postMessage({ type: 'claudeStatus', ok: status.ok, text: status.text });
+          this.view.webview.postMessage({ type: 'claudeStatus', ok: status.ok, text: status.text, problem: status.problem });
           break;
         }
         case 'claudeSignIn':
@@ -2635,6 +2654,12 @@ class SidebarProvider {
             filters: { 'Markdown / text': ['md', 'markdown', 'txt'], 'All files': ['*'] }
           });
           if (uris && uris[0]) this.view.webview.postMessage({ type: 'readmePicked', value: normalizeReadmePath(uris[0].fsPath, base) });
+          break;
+        }
+        case 'settingsGroup': {
+          if (!SETTINGS_GROUPS.includes(msg.id)) break;
+          const g = this.context.globalState;
+          await g.update(SETTINGS_OPEN_KEY, { ...g.get(SETTINGS_OPEN_KEY, {}), [msg.id]: !!msg.open });
           break;
         }
         case 'saveSettings': {
@@ -2752,7 +2777,7 @@ function activate(context) {
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider('devAssist.sidebar', sidebar),
 
-    command('devAssist.openSettings', () => sidebar.openSettings()),
+    command('devAssist.openSettings', (target) => sidebar.openSettings(target)),
     command('devAssist.draftHighlights', async () => {
       const preset = listPresets(sidebar.presetsDir).find((p) => isPreset(p.id, PORTFOLIO_PRESET));
       if (preset) await runPreset(context, sidebar.presetsDir, preset, '', '', await activeRepo(context));

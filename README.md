@@ -48,13 +48,13 @@ npm run package
 
 3. In VS Code, run **Extensions: Install from VSIX...** and select the generated `.vsix` file.
 
-The code loads `./claudecode`, and `package.json` names `placeholder.svg` as the icon. Neither file is tracked in the repository, so a fresh clone needs both added.
+`package.json` names `placeholder.svg` as the icon. That file is not tracked in the repository, so a fresh clone needs it added.
 
 ## Usage
 
 ### Set up a provider
 
-Open the **DevAssist** view in the activity bar. Click the gear icon or run **DevAssist: Settings**.
+Open the **DevAssist** view in the activity bar. Click the gear icon or run **DevAssist: Settings**, then open **AI provider**.
 
 - **Claude Code**: no API key is needed. Click **Sign in** to run Claude Code's sign-in in a terminal. Prompts count against your Claude plan's usage limits.
 - **Other providers**: select the provider, enter its API key and click **Save**.
@@ -217,7 +217,7 @@ DevAssist asks before it runs the commands of an app, and asks again when anythi
 
 ### Tag and release on push
 
-Turn on **Autotag** in Settings. Automation stays idle in a window until you open the DevAssist sidebar or use one of its commands there. From then on, when you push the latest commit from this computer, on any branch, DevAssist creates the tag `vX.Y.Z` and pushes it without asking.
+Turn on **Autotag** under **Publishing** in Settings. Automation stays idle in a window until you open the DevAssist sidebar or use one of its commands there. From then on, when you push the latest commit from this computer, on any branch, DevAssist creates the tag `vX.Y.Z` and pushes it without asking.
 
 Opening or reloading a window, saving settings and switching repositories never tag by themselves. If the latest commit was pushed from this computer while DevAssist was not active and has no version tag, a notification offers to **Tag** it. Close it and it is not offered again for that commit. Commits that arrive by pulling or switching branches are ignored. If git's log of ref changes (`core.logAllRefUpdates`) is turned off, DevAssist cannot recognise a push, so it offers the tag instead.
 
@@ -233,7 +233,7 @@ With **Auto releaselog** also on, a new tag is followed by a published GitHub re
 
 ### Clean new files
 
-1. In Settings, tick **Clean new files before commit** and choose **Hidden characters in text**, **Metadata in images** or both.
+1. In Settings, open **Clean new files**, tick **Clean new files before commit** and choose **Hidden characters in text**, **Metadata in images** or both.
 2. Click **Save**. This adds a pre-commit hook to the repository chosen in the sidebar. Other repositories are not affected.
 
 Each commit then cleans the files that are not in the last commit, stages the cleaned versions and continues. Files already in the repository are never changed, even when you edit, move or replace them. The result is shown in a notification, the DevAssist output and the terminal.
@@ -253,7 +253,7 @@ An existing shell hook is kept and runs after the cleaning. DevAssist asks befor
 
 ### Upload logs to Azure
 
-1. In Settings, set **Send generated logs to Azure**.
+1. In Settings, open **Azure upload** and set **Send generated logs to Azure**.
 2. Click **Sign in with Microsoft**. DevAssist signs in with Microsoft Entra ID through VS Code.
 3. Choose a **Storage account**. The list covers the tenants and subscriptions you can access.
 4. Choose a **Container**, or enter a name under **New container** and click **Create**. A private container is created straight away. **↻** reloads the list.
@@ -281,27 +281,29 @@ Items are stored as files in the extension's VS Code global storage folder.
 
 Change these in the DevAssist Settings form unless noted. API keys are kept in VS Code secrets.
 
-| Setting | What it does | Default |
-|---|---|---|
-| Provider | Provider used when a preset or sidebar choice names none | Google Gemini |
-| API key | Key for each provider except Claude Code | Empty |
-| Model | Model for each provider | See below |
-| Base URL | HTTPS endpoint for the custom provider | Empty |
-| Claude Code path | Location of Claude Code | Found automatically |
-| Autotag | Tags the commits you push and pushes the tags | Off |
-| Auto releaselog | Publishes a GitHub release. Requires Autotag | Off |
-| Release title | Version number or commit message | Version number |
-| Clean new files before commit | Cleans hidden characters, image metadata or both, saved per repository | Off |
-| README location | README used by the README presets, saved per project | `README.md` |
-| GitHub username | Whose public profile the profile presets read | Owner of the repository's GitHub remote |
-| Portfolio website | Where `PortfolioHighlights` reads your projects and changelogs | `https://glursolutions.com` |
-| Send generated logs to Azure | Don't send, Changelogs, Release logs or Both | Don't send |
-| Storage account | Azure storage account to upload to, chosen after Microsoft sign-in | Empty |
-| Container | Destination container | Empty |
-| Overwrite existing files | Replaces files already in the container | Off |
-| Attachments (under each preset) | What the preset sends | Set by the preset |
-| Model row (under each preset) | Provider and model override | Set by the preset |
-| Version override (sidebar) | Version for presets, tags and releases, saved per repository and cleared after tagging | Empty |
+The form has four dropdowns, with README location, GitHub username and Portfolio website below them. Each dropdown shows its current values, or a ⚠ warning when something needs attention, such as a missing API key. DevAssist remembers which dropdowns you leave open, for all projects.
+
+| Where | Setting | What it does | Default |
+|---|---|---|---|
+| AI provider | Provider | Provider used when a preset or sidebar choice names none | Google Gemini |
+| AI provider | API key | Key for each provider except Claude Code | Empty |
+| AI provider | Model | Model for each provider | See below |
+| AI provider | Base URL | HTTPS endpoint for the custom provider | Empty |
+| AI provider | Claude Code path | Location of Claude Code | Found automatically |
+| Publishing | Autotag | Tags the commits you push and pushes the tags | Off |
+| Publishing | Auto releaselog | Publishes a GitHub release. Requires Autotag | Off |
+| Publishing | Release title | Version number or commit message | Version number |
+| Clean new files | Clean new files before commit | Cleans hidden characters, image metadata or both, saved per repository | Off |
+| Azure upload | Send generated logs to Azure | Don't send, Changelogs, Release logs or Both | Don't send |
+| Azure upload | Storage account | Azure storage account to upload to, chosen after Microsoft sign-in | Empty |
+| Azure upload | Container | Destination container | Empty |
+| Azure upload | Overwrite existing files | Replaces files already in the container | Off |
+| Below the dropdowns | README location | README used by the README presets, saved per project | `README.md` |
+| Below the dropdowns | GitHub username | Whose public profile the profile presets read | Owner of the repository's GitHub remote |
+| Below the dropdowns | Portfolio website | Where `PortfolioHighlights` reads your projects and changelogs | `https://glursolutions.com` |
+| Under each preset | Attachments | What the preset sends | Set by the preset |
+| Under each preset | Model row | Provider and model override | Set by the preset |
+| Sidebar | Version override | Version for presets, tags and releases, saved per repository and cleared after tagging | Empty |
 
 Default models:
 

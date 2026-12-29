@@ -99,7 +99,8 @@ function getHtml(cspSource) {
   .settings { display: flex; flex-direction: column; gap: 8px; }
   .settings h2 { margin: 0 0 4px; font-size: 1.1em; }
   .settings label { display: flex; flex-direction: column; gap: 4px; font-size: 0.9em; }
-  input.invalid { border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground)); }
+  input.invalid, select.invalid { border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground)); }
+  input[type="checkbox"].invalid { outline: 1px solid var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground)); outline-offset: 1px; }
   .gitstatus {
     margin-top: 10px; padding: 6px 8px; border-radius: 4px; font-size: 0.85em; word-break: break-word;
     color: var(--vscode-descriptionForeground);
@@ -129,113 +130,177 @@ function getHtml(cspSource) {
   .promptcfg .row { gap: 4px; }
   .promptcfg select { flex: 1; min-width: 0; }
   .promptcfg input { flex: 1; min-width: 0; }
-  .settings h3 { margin: 10px 0 0; font-size: 1em; }
   .settings label.sub { margin-left: 22px; }
+  .settings label.sub2 { margin-left: 44px; }
+  .grow { flex: 1; min-width: 0; }
+  button.fit { flex: none; }
+  /* Settings groups: full-width headers, so they cancel the 12px padding of the body. */
+  #settings { min-height: calc(100vh - 24px); }
+  .groups { margin: 0 -12px; }
+  .group > summary {
+    display: flex; align-items: center; gap: 6px;
+    padding: 5px 12px 5px 8px;
+    list-style: none; cursor: pointer; user-select: none;
+    color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));
+    background: var(--vscode-sideBarSectionHeader-background, transparent);
+    border-top: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-contrastBorder, transparent));
+  }
+  .group > summary::-webkit-details-marker { display: none; }
+  .group > summary::before {
+    content: ''; flex: none; width: 6px; height: 6px; margin: 0 4px;
+    border: solid currentColor; border-width: 0 1px 1px 0;
+    transform: rotate(-45deg); transition: transform 0.1s;
+  }
+  .group[open] > summary::before { transform: translateY(-2px) rotate(45deg); }
+  .group > summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+  .group-name { flex: none; font-weight: 600; }
+  .group-value {
+    flex: 1; min-width: 0; text-align: right; font-size: 0.9em;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--vscode-descriptionForeground);
+  }
+  .group-value.warn { color: var(--vscode-errorForeground); }
+  .group-body { padding: 8px 12px 14px 20px; }
+  .general { margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, var(--vscode-contrastBorder, rgba(128, 128, 128, 0.35)))); }
+  .savebar {
+    position: sticky; bottom: 0; z-index: 1;
+    margin: auto -12px -12px; padding: 8px 12px 12px;
+    background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+    border-top: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, var(--vscode-contrastBorder, rgba(128, 128, 128, 0.35))));
+  }
+  .savebar .status { min-height: 0; }
+  .savebar .status:not(:empty) { margin-bottom: 6px; }
+  /* Keeps a focused field clear of the pinned buttons. */
+  #settings summary, #settings input, #settings select, #settings button { scroll-margin-bottom: 90px; }
+  .savebar button { scroll-margin-bottom: 0 !important; }
+  @media (prefers-reduced-motion: reduce) { .group > summary::before { transition: none; } }
   .empty { padding: 16px 0; text-align: center; color: var(--vscode-descriptionForeground); }
 </style>
 </head>
 <body>
   <div id="settings" class="settings" hidden>
     <h2>Settings</h2>
-    <label>Provider
-      <select id="provider"></select>
-    </label>
-    <label id="baseUrlRow" hidden>Base URL
-      <input id="baseUrl" type="text" spellcheck="false" placeholder="https://example.com/v1" />
-      <span class="hint">OpenAI-compatible endpoint; /chat/completions is added automatically.</span>
-    </label>
-    <label id="apiKeyRow">API key
-      <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="Enter your API key" />
-    </label>
-    <div id="claudeRow" class="settings" hidden>
-      <div id="claudeStatus" class="status"></div>
-      <div class="row">
-        <button id="claudeSignIn" class="secondary" type="button">Sign in</button>
-        <button id="claudeCheck" class="secondary" type="button">Check again</button>
-      </div>
-      <label>Claude Code path <span class="hint">(optional)</span>
-        <input id="claudePath" type="text" spellcheck="false" placeholder="Found automatically" />
-        <span class="hint">No API key: prompts run through Claude Code and count against your Claude plan's usage limits. Models: haiku, sonnet, opus.</span>
-      </label>
-    </div>
-    <label>Model
-      <input id="model" type="text" spellcheck="false" />
-    </label>
-    <label class="check"><input id="autoTag" type="checkbox" /> Autotag
-      <span class="hint">When the latest commit is pushed, tag it vX.Y.Z (from the commit message or package.json) and push the tag.</span>
-    </label>
-    <label class="check"><input id="autoRelease" type="checkbox" /> Auto releaselog
-      <span class="hint">After autotag, publish a GitHub release from output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md. Requires Autotag.</span>
-    </label>
-    <label id="releaseTitleRow">Release title
-      <select id="releaseTitle">
-        <option value="version">Version number (e.g. v0.6.0)</option>
-        <option value="commit">Commit message</option>
-      </select>
-      <span class="hint">Used for the title of the GitHub release. Applies when Auto releaselog is on.</span>
-    </label>
-    <label id="readmePathRow">README location
-      <div class="row">
-        <input id="readmePath" type="text" spellcheck="false" placeholder="README.md" style="flex:1;min-width:0" />
-        <button id="browseReadme" class="secondary" type="button">Browse…</button>
-      </div>
-      <span class="hint">The README that UpdateReadMe and CreateReadMe use. Relative to the repository root; saved for this project. Default README.md.</span>
-    </label>
-    <label>GitHub username
-      <input id="githubUser" type="text" spellcheck="false" placeholder="Owner of the repository's GitHub remote" />
-      <span class="hint">Whose public profile CreateProfileReadme and UpdateProfileReadme read. Empty uses the owner of the active repository.</span>
-    </label>
-    <label>Portfolio website
-      <input id="portfolioSite" type="text" spellcheck="false" placeholder="https://glursolutions.com" />
-      <span class="hint">Where PortfolioHighlights reads your projects and changelogs. Drafts go to the storage account chosen under Azure upload.</span>
-    </label>
-    <div id="cleanRow" class="settings">
-      <h3>Clean new files</h3>
-      <label class="check"><input id="cleanOn" type="checkbox" /> Clean new files before commit
-        <span class="hint">Adds a pre-commit hook to this repository. Files already in the last commit are never changed. Needs Python 3.10 or later.</span>
-      </label>
-      <label class="check sub"><input id="cleanText" type="checkbox" /> Hidden characters in text</label>
-      <label class="check sub"><input id="cleanImages" type="checkbox" /> Metadata in images</label>
-      <span id="cleanRepo" class="hint"></span>
-      <div id="cleanStatus" class="status"></div>
-    </div>
-    <h3>Azure upload</h3>
-    <label>Send generated logs to Azure
-      <select id="azureSend">
-        <option value="off">Don't send</option>
-        <option value="changelog">Changelogs</option>
-        <option value="release">Release logs</option>
-        <option value="both">Both</option>
-      </select>
-      <span class="hint">After Change&amp;ReleaseLog saves its files to output/, upload them to an Azure Blob Storage container. Blobs keep the file names (CHANGELOG-vX-Y-Z.md, RELEASE_NOTES-vX-Y-Z.md).</span>
-    </label>
-    <div id="azureFields" class="settings">
-      <div id="azureStatus" class="status"></div>
-      <button id="azureSignIn" class="secondary" type="button">Sign in with Microsoft</button>
-      <label>Storage account
-        <select id="azureAccount"></select>
-      </label>
-      <label>Container
-        <div class="row">
-          <select id="azureContainer" style="flex:1;min-width:0"></select>
-          <button id="azureRefresh" class="ghost" type="button" title="Reload containers">↻</button>
+    <div class="groups">
+      <details id="aiGroup" class="group">
+        <summary><span class="group-name">AI provider</span><span id="aiSummary" class="group-value"></span></summary>
+        <div class="settings group-body">
+          <label>Provider
+            <select id="provider"></select>
+          </label>
+          <label id="baseUrlRow" hidden>Base URL
+            <input id="baseUrl" type="text" spellcheck="false" placeholder="https://example.com/v1" />
+            <span class="hint">OpenAI-compatible endpoint; /chat/completions is added automatically.</span>
+          </label>
+          <label id="apiKeyRow">API key
+            <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="Enter your API key" />
+          </label>
+          <div id="claudeRow" class="settings" hidden>
+            <div id="claudeStatus" class="status"></div>
+            <div class="row">
+              <button id="claudeSignIn" class="secondary" type="button">Sign in</button>
+              <button id="claudeCheck" class="secondary" type="button">Check again</button>
+            </div>
+            <label>Claude Code path <span class="hint">(optional)</span>
+              <input id="claudePath" type="text" spellcheck="false" placeholder="Found automatically" />
+              <span class="hint">No API key: prompts run through Claude Code and count against your Claude plan's usage limits. Models: haiku, sonnet, opus.</span>
+            </label>
+          </div>
+          <label>Model
+            <input id="model" type="text" spellcheck="false" />
+          </label>
         </div>
-      </label>
-      <label>New container <span class="hint">(optional)</span>
-        <div class="row">
-          <input id="azureNew" type="text" spellcheck="false" autocomplete="off" placeholder="releases" style="flex:1;min-width:0" />
-          <button id="azureCreate" class="secondary" type="button" style="flex:none">Create</button>
+      </details>
+      <details id="publishingGroup" class="group">
+        <summary><span class="group-name">Publishing</span><span id="publishingSummary" class="group-value"></span></summary>
+        <div class="settings group-body">
+          <label class="check"><input id="autoTag" type="checkbox" /> Autotag
+            <span class="hint">When the latest commit is pushed, tag it vX.Y.Z (from the commit message or package.json) and push the tag.</span>
+          </label>
+          <label class="check sub"><input id="autoRelease" type="checkbox" /> Auto releaselog
+            <span class="hint">After autotag, publish a GitHub release from output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md. Requires Autotag.</span>
+          </label>
+          <label id="releaseTitleRow" class="sub2">Release title
+            <select id="releaseTitle">
+              <option value="version">Version number (e.g. v0.6.0)</option>
+              <option value="commit">Commit message</option>
+            </select>
+            <span class="hint">Used for the title of the GitHub release. Applies when Auto releaselog is on.</span>
+          </label>
         </div>
-        <span class="hint">Created in Azure straight away, as a private container.</span>
+      </details>
+      <details id="cleanGroup" class="group">
+        <summary><span class="group-name">Clean new files</span><span id="cleanSummary" class="group-value"></span></summary>
+        <div class="settings group-body">
+          <label class="check"><input id="cleanOn" type="checkbox" /> Clean new files before commit
+            <span class="hint">Adds a pre-commit hook to this repository. Files already in the last commit are never changed. Needs Python 3.10 or later.</span>
+          </label>
+          <label class="check sub"><input id="cleanText" type="checkbox" /> Hidden characters in text</label>
+          <label class="check sub"><input id="cleanImages" type="checkbox" /> Metadata in images</label>
+          <span id="cleanRepo" class="hint"></span>
+          <div id="cleanStatus" class="status"></div>
+        </div>
+      </details>
+      <details id="azureGroup" class="group">
+        <summary><span class="group-name">Azure upload</span><span id="azureSummary" class="group-value"></span></summary>
+        <div class="settings group-body">
+          <label>Send generated logs to Azure
+            <select id="azureSend">
+              <option value="off">Don't send</option>
+              <option value="changelog">Changelogs</option>
+              <option value="release">Release logs</option>
+              <option value="both">Both</option>
+            </select>
+            <span class="hint">After Change&amp;ReleaseLog saves its files to output/, upload them to an Azure Blob Storage container. Blobs keep the file names (CHANGELOG-vX-Y-Z.md, RELEASE_NOTES-vX-Y-Z.md).</span>
+          </label>
+          <div id="azureFields" class="settings">
+            <div id="azureStatus" class="status"></div>
+            <button id="azureSignIn" class="secondary" type="button">Sign in with Microsoft</button>
+            <label>Storage account
+              <select id="azureAccount"></select>
+            </label>
+            <label>Container
+              <div class="row">
+                <select id="azureContainer" class="grow"></select>
+                <button id="azureRefresh" class="ghost" type="button" title="Reload containers">↻</button>
+              </div>
+            </label>
+            <label>New container <span class="hint">(optional)</span>
+              <div class="row">
+                <input id="azureNew" type="text" spellcheck="false" autocomplete="off" placeholder="releases" class="grow" />
+                <button id="azureCreate" class="secondary fit" type="button">Create</button>
+              </div>
+              <span class="hint">Created in Azure straight away, as a private container.</span>
+            </label>
+            <label class="check"><input id="azureOverwrite" type="checkbox" /> Overwrite existing files
+              <span class="hint">When off, a file that already exists in the container is skipped.</span>
+            </label>
+          </div>
+        </div>
+      </details>
+    </div>
+    <div class="settings general">
+      <label id="readmePathRow">README location
+        <div class="row">
+          <input id="readmePath" type="text" spellcheck="false" placeholder="README.md" class="grow" />
+          <button id="browseReadme" class="secondary fit" type="button">Browse…</button>
+        </div>
+        <span class="hint">The README that UpdateReadMe and CreateReadMe use. Relative to the repository root; saved for this project. Default README.md.</span>
       </label>
-      <label class="check"><input id="azureOverwrite" type="checkbox" /> Overwrite existing files
-        <span class="hint">When off, a file that already exists in the container is skipped.</span>
+      <label>GitHub username
+        <input id="githubUser" type="text" spellcheck="false" placeholder="Owner of the repository's GitHub remote" />
+        <span class="hint">Whose public profile CreateProfileReadme and UpdateProfileReadme read. Empty uses the owner of the active repository.</span>
+      </label>
+      <label>Portfolio website
+        <input id="portfolioSite" type="text" spellcheck="false" placeholder="https://glursolutions.com" />
+        <span class="hint">Where PortfolioHighlights reads your projects and changelogs. Drafts go to the storage account chosen under Azure upload.</span>
       </label>
     </div>
-    <div id="settingsError" class="status err"></div>
-    <div class="row">
-      <button id="saveSettings" class="primary">Save</button>
-      <button id="cancelSettings" class="secondary">Cancel</button>
+    <div class="savebar">
+      <div id="settingsError" class="status err" role="alert"></div>
+      <div class="row">
+        <button id="saveSettings" class="primary">Save</button>
+        <button id="cancelSettings" class="secondary">Cancel</button>
+      </div>
     </div>
   </div>
 
@@ -285,7 +350,7 @@ function getHtml(cspSource) {
         <option value="changelog">Changelogs</option>
         <option value="release">Release logs</option>
       </select>
-      <button id="generateAll" class="secondary" type="button" style="flex:none">Generate all</button>
+      <button id="generateAll" class="secondary fit" type="button">Generate all</button>
     </div>
     <span class="hint">Regenerates output/vX.Y.Z/ for every version in this repository's history. You confirm before anything is sent.</span>
     <button id="inspectNew" class="secondary" type="button">Inspect new files</button>
@@ -593,6 +658,69 @@ function getHtml(cspSource) {
     $('settings').hidden = !show;
     $('main').hidden = show;
   }
+  // Settings groups. The person's own clicks are remembered; a group opened by an error or a notification is not.
+  var GROUPS = ['ai', 'publishing', 'clean', 'azure'];
+  GROUPS.forEach(function (id) {
+    $(id + 'Group').querySelector('summary').addEventListener('click', function () {
+      vscode.postMessage({ type: 'settingsGroup', id: id, open: !$(id + 'Group').open });
+    });
+  });
+  // Moves to a field or header, opening the group it is in when keepClosed is not set.
+  function reveal(el, keepClosed) {
+    var group = el.closest('details');
+    if (group && !keepClosed) group.open = true;
+    el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: el.tagName === 'SUMMARY' ? 'start' : 'center' });
+  }
+  // A group's name means its header; anything else is the id of a field.
+  function target(name) {
+    return GROUPS.indexOf(name) < 0 ? $(name) : $(name + 'Group').querySelector('summary');
+  }
+  function setSummary(id, text, warning) {
+    var el = $(id + 'Summary');
+    el.textContent = warning ? '⚠ ' + warning : text;
+    el.title = el.textContent;
+    el.className = 'group-value' + (warning ? ' warn' : '');
+  }
+  function aiWarning(model) {
+    if (st.current === 'claude-code') return claudeWarning;
+    if (st.current === 'custom' && !$('baseUrl').value.trim()) return 'No URL';
+    if (!$('apiKey').value) return 'No API key';
+    return model ? '' : 'No model';
+  }
+  function cleanWarning() {
+    if (clean.failed) return 'Check failed';
+    if (!cleanRoot || !$('cleanOn').checked || !clean.checked) return '';
+    if (!clean.python) return 'Python missing';
+    return clean.on && !clean.installed ? 'Hook missing' : '';
+  }
+  function syncSummaries() {
+    var info = providerInfo(st.current);
+    var model = $('model').value.trim() || info.defaultModel;
+    setSummary('ai', String(info.label || info.id).replace(/ [(].*[)]$/, '') + (model ? ' · ' + model : ''), aiWarning(model));
+    setSummary('publishing', !$('autoTag').checked ? 'Off' : $('autoRelease').checked ? 'Autotag + release' : 'Autotag');
+    var what = [$('cleanText').checked && 'Text', $('cleanImages').checked && 'images'].filter(Boolean).join(' + ');
+    what = what ? what.charAt(0).toUpperCase() + what.slice(1) : 'Nothing chosen';
+    setSummary('clean', !cleanRoot ? 'No repository' : $('cleanOn').checked ? what : 'Off', cleanWarning());
+    var send = $('azureSend');
+    var on = send.value !== 'off';
+    setSummary('azure', on ? send.options[send.selectedIndex].text + (az.container ? ' → ' + az.container : '') : 'Off', on ? azureWarning : '');
+  }
+  // Marks the field that stopped the save. The mark goes when something in the same group changes.
+  var problemField = null;
+  function showProblem(problem) {
+    if (problemField) problemField.classList.remove('invalid');
+    problemField = problem ? problem.field : null;
+    $('settingsError').textContent = problem ? problem.text : '';
+    if (!problem) return;
+    problemField.classList.add('invalid');
+    reveal(problemField);
+  }
+  $('settings').addEventListener('input', syncSummaries);
+  $('settings').addEventListener('change', function (e) {
+    if (problemField && problemField.closest('details') === e.target.closest('details')) showProblem(null);
+    syncSummaries();
+  });
   // Settings state: every provider keeps its own key and model while the form is open.
   var st = { providers: [], keys: {}, models: {}, current: 'gemini' };
 
@@ -614,7 +742,9 @@ function getHtml(cspSource) {
     $('claudeRow').hidden = !claude;
     if (claude) checkClaude();
   }
+  var claudeWarning = ''; // for the header, '' while checking
   function checkClaude() {
+    claudeWarning = '';
     $('claudeStatus').textContent = 'Checking Claude Code…';
     $('claudeStatus').className = 'status';
     vscode.postMessage({ type: 'claudeStatus', path: $('claudePath').value });
@@ -639,6 +769,8 @@ function getHtml(cspSource) {
     st.current = $('provider').value;
     loadFields();
   });
+  var azureWarning = ''; // for the header
+  var azureChecked = false; // Azure is contacted once per visit, when its group is first open
   // Azure: the chosen account and container are kept here so they survive while the lists load.
   var az = { accounts: [], url: '', tenant: '', container: '' };
   function fillSelect(sel, options, value, empty) {
@@ -686,14 +818,16 @@ function getHtml(cspSource) {
   }
   function syncAzure() {
     var on = $('azureSend').value !== 'off';
-    var was = !$('azureFields').hidden;
     $('azureFields').hidden = !on;
-    if (on && !was) loadAccounts(false);
+    if (!on || azureChecked || !$('azureGroup').open) return;
+    azureChecked = true;
+    loadAccounts(false);
   }
+  $('azureGroup').addEventListener('toggle', syncAzure);
   $('azureSend').addEventListener('change', syncAzure);
   $('azureSignIn').addEventListener('click', function () { loadAccounts(true); });
   $('azureAccount').addEventListener('change', function () { pickAccount($('azureAccount').value); });
-  $('azureContainer').addEventListener('change', function () { az.container = $('azureContainer').value; $('azureContainer').classList.remove('invalid'); });
+  $('azureContainer').addEventListener('change', function () { az.container = $('azureContainer').value; });
   $('azureRefresh').addEventListener('click', function (ev) { ev.preventDefault(); loadContainers(); });
   $('azureCreate').addEventListener('click', function (ev) {
     ev.preventDefault();
@@ -701,17 +835,20 @@ function getHtml(cspSource) {
     azureStatus('Creating container…');
     vscode.postMessage({ type: 'azureCreate', accountUrl: az.url, tenantId: az.tenant, name: $('azureNew').value.trim() });
   });
-  // Returns an error text, or '' when the Azure part of the form is fine.
+  // Returns { text, field }, or null when the Azure part of the form is fine.
   function azureProblem() {
-    if ($('azureSend').value === 'off') return '';
-    if (!az.url) return 'Sign in and choose a storage account.';
-    if (!az.container) { $('azureContainer').classList.add('invalid'); return 'Choose an Azure container.'; }
-    return '';
+    if ($('azureSend').value === 'off') return null;
+    if (!az.url) return { text: 'Sign in and choose a storage account.', field: $('azureAccount') };
+    if (!az.container) return { text: 'Choose an Azure container.', field: $('azureContainer') };
+    return null;
   }
   $('autoTag').addEventListener('change', syncAutoRelease);
 
+  var clean = {}; // what is known about cleaning in this repository; checked, python and installed arrive later
   var cleanRoot = '';
   function syncClean() {
+    $('cleanOn').disabled = !cleanRoot;
+    $('cleanOn').parentNode.classList.toggle('disabled', !cleanRoot);
     ['cleanText', 'cleanImages'].forEach(function (id) {
       $(id).disabled = !$('cleanOn').checked;
       $(id).parentNode.classList.toggle('disabled', !$('cleanOn').checked);
@@ -719,7 +856,7 @@ function getHtml(cspSource) {
   }
   function cleanProblem() {
     return cleanRoot && $('cleanOn').checked && !$('cleanText').checked && !$('cleanImages').checked
-      ? 'Choose what to clean in new files: text, images or both.' : '';
+      ? { text: 'Choose what to clean in new files: text, images or both.', field: $('cleanText') } : null;
   }
   $('cleanOn').addEventListener('change', syncClean);
   $('inspectNew').addEventListener('click', function () { vscode.postMessage({ type: 'inspectNewFiles' }); });
@@ -727,7 +864,7 @@ function getHtml(cspSource) {
 
   $('saveSettings').addEventListener('click', function () {
     var problem = cleanProblem() || azureProblem();
-    $('settingsError').textContent = problem;
+    showProblem(problem);
     if (problem) return;
     stashFields();
     vscode.postMessage({
@@ -797,14 +934,15 @@ function getHtml(cspSource) {
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
       $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';
-      var clean = msg.clean || {};
+      clean = msg.clean || {};
       cleanRoot = clean.root || '';
-      $('cleanRow').hidden = !cleanRoot;
       $('cleanOn').checked = !!clean.on;
       $('cleanText').checked = clean.text !== false;
       $('cleanImages').checked = clean.images !== false;
-      $('cleanRepo').textContent = 'Repository: ' + (clean.name || '');
-      $('cleanStatus').textContent = 'Checking for Python…';
+      $('cleanRepo').textContent = cleanRoot ? 'Repository: ' + clean.name
+        : clean.failed ? 'The cleaning setup of this repository could not be read: ' + clean.failed
+        : 'No git repository was found. Open a folder with a git repository to use this.';
+      $('cleanStatus').textContent = cleanRoot ? 'Checking for Python…' : '';
       $('cleanStatus').className = 'status';
       syncClean();
       var saved = msg.azure || {};
@@ -814,26 +952,37 @@ function getHtml(cspSource) {
       renderContainers([]);
       azureStatus('');
       $('azureNew').value = '';
-      $('azureFields').hidden = true; // so syncAzure loads the accounts when uploading is on
+      azureWarning = '';
+      azureChecked = false;
       $('azureOverwrite').checked = !!saved.overwrite;
-      $('settingsError').textContent = '';
-      $('azureContainer').classList.remove('invalid');
+      showProblem(null);
+      var open = msg.open || {};
+      GROUPS.forEach(function (id) { $(id + 'Group').open = !!open[id]; });
       syncAzure();
       syncAutoRelease();
       loadFields();
+      syncSummaries();
       showSettings(true);
-      $('apiKey').focus();
+      window.scrollTo(0, 0);
+      reveal((msg.target && target(msg.target)) || $('aiGroup').querySelector('summary'), !msg.target);
     }
     if (msg.type === 'claudeStatus') {
       $('claudeStatus').textContent = msg.text;
       $('claudeStatus').className = 'status ' + (msg.ok ? 'ok' : 'err');
+      claudeWarning = msg.ok ? '' : msg.problem;
+      syncSummaries();
     }
     if (msg.type === 'cleanStatus') {
       $('cleanStatus').textContent = msg.text;
       $('cleanStatus').className = 'status ' + (msg.ok ? 'ok' : 'err');
+      clean.checked = true;
+      clean.python = msg.python;
+      clean.installed = msg.installed;
+      syncSummaries();
     }
     if (msg.type === 'azureAccounts') {
       az.signedIn = msg.ok ? msg.text : '';
+      azureWarning = msg.accounts ? '' : 'Sign in';
       azureStatus(msg.text, msg.ok);
       if (msg.accounts) {
         az.accounts = msg.accounts;
@@ -842,12 +991,18 @@ function getHtml(cspSource) {
         if (known) pickAccount(az.url);
         else if (az.accounts.length === 1) { pickAccount(az.accounts[0].url); renderAccounts(); }
       }
+      syncSummaries();
     }
     if (msg.type === 'azureContainers' && msg.accountUrl === az.url) {
       azureStatus(msg.text || az.signedIn || '', msg.text || az.signedIn ? msg.ok : undefined);
       if (msg.containers) {
-        if (msg.selected) { az.container = msg.selected; $('azureNew').value = ''; }
+        if (msg.selected) {
+          az.container = msg.selected;
+          $('azureNew').value = '';
+          if (problemField === $('azureContainer')) showProblem(null);
+        }
         renderContainers(msg.containers);
+        syncSummaries();
       }
     }
     if (msg.type === 'readmePicked') { $('readmePath').value = msg.value || ''; }
