@@ -275,9 +275,9 @@ function getHtml(cspSource) {
       <select id="commit"><option value="uncommitted">Uncommitted changes</option></select>
       <button id="refreshGit" class="ghost" title="Reload commits">↻</button>
     </div>
-    <label for="versionOverride">Version override <span class="hint">(optional)</span></label>
+    <label for="versionOverride">Version override<span id="versionRepo"></span> <span class="hint">(optional)</span></label>
     <input id="versionOverride" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. 0.8.3" />
-    <span class="hint">Used instead of the version found in the commit or package.json, and instead of the version prompt. Leave empty to detect it.</span>
+    <span class="hint">Used instead of the version found in the commit or package.json, and instead of the version prompt. Saved for this repository, and cleared once autotag has used it. Leave empty to detect it.</span>
     <label for="allKind">Logs for all versions</label>
     <div class="row">
       <select id="allKind">
@@ -321,27 +321,33 @@ function getHtml(cspSource) {
   $('refreshGit').addEventListener('click', function () { vscode.postMessage({ type: 'refreshGit' }); });
 
   var providerList = [];
-  // Version override: optional X.Y.Z (leading v allowed), remembered while the sidebar is reloaded.
+  // Version override: optional X.Y.Z (leading v allowed). The extension keeps one per repository.
   var versionEl = $('versionOverride');
   var VERSION_OK = /^v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.]+)?$/i;
   var pProviderEl = $('pProvider'), pModelEl = $('pModel'), pAttachEl = $('pAttach');
   var saved = vscode.getState() || {};
   var pProviderWanted = saved.pProvider || '';
-  versionEl.value = saved.versionOverride || '';
+  var versionRoot = null; // the repository the field belongs to
   pModelEl.value = saved.pModel || '';
   pAttachEl.value = saved.pAttach || '';
   function saveState() {
-    vscode.setState({ versionOverride: versionEl.value, pProvider: pProviderEl.value || pProviderWanted, pModel: pModelEl.value, pAttach: pAttachEl.value });
-  }
-  // Tell the extension about the override, so autotag and the release use the same version as the presets.
-  function sendVersionOverride() {
-    vscode.postMessage({ type: 'versionOverride', value: versionEl.value });
+    vscode.setState({ pProvider: pProviderEl.value || pProviderWanted, pModel: pModelEl.value, pAttach: pAttachEl.value });
   }
   versionEl.addEventListener('input', function () {
     versionEl.classList.remove('invalid');
-    saveState();
-    sendVersionOverride();
+    vscode.postMessage({ type: 'versionOverride', root: versionRoot, value: versionEl.value });
   });
+  // Shows the selected repository's override. A refresh never replaces what is being typed.
+  function renderVersion(git) {
+    var root = git.root || '';
+    var switched = root !== versionRoot;
+    versionRoot = root;
+    $('versionRepo').textContent = root ? ' for ' + root.split(/[\\\\/]/).pop() : '';
+    if (switched || (root && document.activeElement !== versionEl)) {
+      versionEl.value = git.versionOverride || '';
+      versionEl.classList.remove('invalid');
+    }
+  }
 
   // Save and Upload .txt stay disabled until provider, model and attachments are all filled in.
   function promptCfg() {
@@ -764,9 +770,11 @@ function getHtml(cspSource) {
         $('gittext').textContent = msg.git.text;
         $('gitstatus').className = 'gitstatus' + (msg.git.inRepo ? ' repo' : '');
         renderRepos(msg.git);
+        renderVersion(msg.git);
         renderCommits(msg.git);
       }
     }
+    if (msg.type === 'overrideCleared' && msg.root === versionRoot) versionEl.value = '';
     if (msg.type === 'showSettings') {
       st.providers = msg.providers || [];
       st.keys = msg.keys || {};
@@ -855,7 +863,6 @@ function getHtml(cspSource) {
   });
 
   vscode.postMessage({ type: 'ready' });
-  sendVersionOverride();
 })();
 </script>
 </body>

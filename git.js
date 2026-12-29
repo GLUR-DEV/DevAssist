@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 
 const UNCOMMITTED = 'uncommitted';
+const VERSION_TAG_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/i;
 const VERSION_RE = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)/;
 
 function git(cwd, args, extraEnv) {
@@ -171,7 +172,7 @@ async function githubRepo(root) {
 }
 
 // HEAD commit and whether it equals its upstream (i.e. has been pushed).
-// Returns { hash, branch, remote, pushed } or null (detached HEAD / no commits / no upstream).
+// Returns { hash, branch, remote, ref, pushed }, ref being the remote branch's full name, or null (detached HEAD / no commits / no upstream).
 async function pushState(root) {
   try {
     const branch = (await git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).trim();
@@ -179,15 +180,37 @@ async function pushState(root) {
     let remote = '';
     try { remote = (await git(root, ['config', `branch.${branch}.remote`])).trim(); } catch { /* none */ }
     let upstream;
+    let ref;
     try {
       upstream = (await git(root, ['rev-parse', '@{u}'])).trim();
+      ref = (await git(root, ['rev-parse', '--symbolic-full-name', '@{u}'])).trim();
     } catch {
       if (!remote) remote = 'origin';
-      upstream = (await git(root, ['rev-parse', `refs/remotes/${remote}/${branch}`])).trim();
+      ref = `refs/remotes/${remote}/${branch}`;
+      upstream = (await git(root, ['rev-parse', ref])).trim();
     }
-    return { hash, branch, remote: remote || 'origin', pushed: upstream === hash };
+    return { hash, branch, remote: remote || 'origin', ref, pushed: upstream === hash };
   } catch {
     return null;
+  }
+}
+
+// When a push from this clone last moved the remote branch `ref` to `hash`, in seconds since 1970.
+// 0 when something else did (pull, fetch, clone), null when git keeps no log of ref changes.
+async function pushedAt(root, ref, hash) {
+  let entry = '';
+  try {
+    entry = (await git(root, ['reflog', 'show', '-1', '--no-color', '--date=unix', '--format=%H%x1f%gd%x1f%gs', ref])).trim();
+  } catch { /* no log for this ref */ }
+  if (entry) {
+    const [to, selector, action] = entry.split('\x1f');
+    const time = /@\{(\d+)\}$/.exec(selector || '');
+    return to === hash && action === 'update by push' && time ? Number(time[1]) : 0;
+  }
+  try {
+    return (await git(root, ['config', '--type=bool', '--get', 'core.logAllRefUpdates'])).trim() === 'false' ? null : 0;
+  } catch {
+    return 0; // not set (git logs by default) or "always"
   }
 }
 
@@ -205,8 +228,21 @@ async function isPushed(root, hash) {
   return !!(await git(root, ['branch', '-r', '--contains', hash])).trim();
 }
 
-async function remoteHasTag(root, remote, tag) {
-  return !!(await git(root, ['ls-remote', '--tags', remote, `refs/tags/${tag}`])).trim();
+// Tags on the remote as a Map of tag name -> commit.
+async function remoteTags(root, remote) {
+  const tags = new Map();
+  for (const line of (await git(root, ['ls-remote', '--tags', remote])).split('\n')) {
+    const m = /^([0-9a-f]+)\s+refs\/tags\/(.+?)(\^\{\})?$/.exec(line.trim());
+    if (m && (m[3] || !tags.has(m[2]))) tags.set(m[2], m[1]); // ^{} = the commit an annotated tag points to
+  }
+  return tags;
+}
+
+// Names of the version tags (v1.2.3 or 1.2.3) on a commit: local ones, plus those in `remote` (a remoteTags Map).
+async function versionTags(root, hash, remote = new Map()) {
+  const names = (await git(root, ['tag', '--points-at', hash])).split('\n').map((t) => t.trim());
+  for (const [name, commit] of remote) if (commit === hash) names.push(name);
+  return [...new Set(names)].filter((t) => VERSION_TAG_RE.test(t));
 }
 
 // Creates an annotated tag on `hash` (unless it already exists locally) and pushes it.
@@ -322,6 +358,6 @@ async function changesSincePush(root) {
 module.exports = {
   git,
   findRepos, diffRange, changesSincePush, commitFiles, trackedFiles, readFileAt, hasLocalChanges, headHash, commitFile, pushBranch,
-  pushState, tagTarget, isPushed, remoteHasTag, createAndPushTag,
-  UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
+  pushState, tagTarget, isPushed, pushedAt, remoteTags, versionTags, createAndPushTag,
+  UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFromText, versionFor, previousVersion, githubRepo
 };

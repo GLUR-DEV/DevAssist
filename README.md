@@ -12,7 +12,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - **Multiple repositories**: when the workspace holds more than one git repository, pick which one DevAssist works on.
 - **Saved text**: paste text or upload `.txt` files, then list, open, search and delete them.
 - **Git status**: the sidebar shows the branch and the files and lines changed since the last push.
-- **Autotag**: when enabled, a pushed commit is tagged `vX.Y.Z` and the tag is pushed.
+- **Autotag**: when enabled, a commit you push is tagged `vX.Y.Z` and the tag is pushed.
 - **Auto releaselog**: when enabled, a newly created tag gets a published GitHub release built from your release notes.
 - **Clean new files**: when enabled, a pre-commit hook removes hidden characters and image metadata from files that are new to the repository.
 - **Azure upload**: when enabled, generated changelogs or release notes are sent to an Azure Blob Storage container.
@@ -66,7 +66,7 @@ The shipped presets name Claude Code, so changing the provider in Settings does 
 DevAssist finds the repository each workspace folder belongs to, plus repositories nested up to three levels inside it. Hidden, `node_modules` and `output` folders are not searched. When more than one is found, choose one under **Repository** in the sidebar. The choice is saved per workspace and applies to presets, git status, autotag and releases.
 
 1. Under **Git diff from**, pick **Uncommitted changes** or a commit. Uncommitted changes cover tracked files only. A commit covers only that commit's changes.
-2. Optionally enter a **Version override** such as `1.2.3`.
+2. Optionally enter a **Version override** such as `1.2.3`. Each repository has its own.
 3. Pick the **Attachments** if the preset offers a choice.
 4. Click **Run**. **Open** shows the preset's prompt.
 
@@ -217,11 +217,19 @@ DevAssist asks before it runs the commands of an app, and asks again when anythi
 
 ### Tag and release on push
 
-Turn on **Autotag** in Settings. Automation stays idle in a window until you open the DevAssist sidebar or use one of its commands there. DevAssist then checks the latest commit at that point, after saving settings and when git refs change. Once the commit matches its remote branch, DevAssist creates the tag `vX.Y.Z` and pushes it without asking. After you switch repositories, a commit that is already pushed is not tagged.
+Turn on **Autotag** in Settings. Automation stays idle in a window until you open the DevAssist sidebar or use one of its commands there. From then on, when you push the latest commit from this computer, on any branch, DevAssist creates the tag `vX.Y.Z` and pushes it without asking.
 
-The version comes from the **Version override**, then the commit message, then `package.json`. If none is found, you are asked. No new tag is pushed if the remote already has it or it exists locally on another commit.
+Opening or reloading a window, saving settings and switching repositories never tag by themselves. If the latest commit was pushed from this computer while DevAssist was not active and has no version tag, a notification offers to **Tag** it. Close it and it is not offered again for that commit. Commits that arrive by pulling or switching branches are ignored. If git's log of ref changes (`core.logAllRefUpdates`) is turned off, DevAssist cannot recognise a push, so it offers the tag instead.
 
-With **Auto releaselog** also on, a new tag is followed by a published GitHub release. You sign in to GitHub through VS Code. The body comes from `output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md`, so run `Change&ReleaseLog` before pushing.
+The version comes from the repository's **Version override**, then the commit message, then `package.json`:
+
+- If the override and the commit message name different versions, you choose one. Cancelling leaves the commit untagged.
+- If none is found, you are asked.
+- The override is cleared once a tag has been created and pushed.
+
+A commit that already has a version tag, such as `v1.2.3` or `1.2.3`, does not get a different one. No tag is pushed if the remote already has it or it exists locally on another commit. Each decision is listed in the **DevAssist** output.
+
+With **Auto releaselog** also on, a new tag is followed by a published GitHub release. You sign in to GitHub through VS Code. The body comes from `output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md`, so run `Change&ReleaseLog` before pushing. When a tag is offered instead, **Tag and release** is a separate button, shown only if that file exists.
 
 ### Clean new files
 
@@ -280,7 +288,7 @@ Change these in the DevAssist Settings form unless noted. API keys are kept in V
 | Model | Model for each provider | See below |
 | Base URL | HTTPS endpoint for the custom provider | Empty |
 | Claude Code path | Location of Claude Code | Found automatically |
-| Autotag | Tags and pushes pushed commits | Off |
+| Autotag | Tags the commits you push and pushes the tags | Off |
 | Auto releaselog | Publishes a GitHub release. Requires Autotag | Off |
 | Release title | Version number or commit message | Version number |
 | Clean new files before commit | Cleans hidden characters, image metadata or both, saved per repository | Off |
@@ -293,7 +301,7 @@ Change these in the DevAssist Settings form unless noted. API keys are kept in V
 | Overwrite existing files | Replaces files already in the container | Off |
 | Attachments (under each preset) | What the preset sends | Set by the preset |
 | Model row (under each preset) | Provider and model override | Set by the preset |
-| Version override (sidebar) | Version for presets, tags and releases | Empty |
+| Version override (sidebar) | Version for presets, tags and releases, saved per repository and cleared after tagging | Empty |
 
 Default models:
 

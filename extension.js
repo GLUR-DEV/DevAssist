@@ -4,8 +4,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { getHtml } = require('./webview');
 const {
-  UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFor, previousVersion, githubRepo
-  , pushState, tagTarget, isPushed, remoteHasTag, createAndPushTag, hasLocalChanges, headHash, commitFile, commitFiles, pushBranch, trackedFiles, readFileAt, changesSincePush
+  UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFromText, versionFor, previousVersion, githubRepo
+  , pushState, pushedAt, tagTarget, isPushed, remoteTags, versionTags, createAndPushTag, hasLocalChanges, headHash, commitFile, commitFiles, pushBranch, trackedFiles, readFileAt, changesSincePush
   , findRepos, diffRange, git
 } = require('./git');
 const { PROVIDERS, getProvider, generate } = require('./providers');
@@ -193,7 +193,9 @@ const RELEASE_TITLE_KEY = 'devAssist.releaseTitle'; // 'version' | 'commit'
 const RELEASE_TITLES = ['version', 'commit'];
 const apiKeySecret = (providerId) => `devAssist.apiKey.${providerId}`;
 const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'none' | 'diff' | 'project' | 'diff+project' }
-const VERSION_OVERRIDE_KEY = 'devAssist.versionOverride'; // sidebar "Version override", also used by autotag
+const LEGACY_VERSION_OVERRIDE_KEY = 'devAssist.versionOverride'; // pre-1.5.3, one value shared by every repository
+const VERSION_OVERRIDE_PREFIX = 'devAssist.versionOverride:'; // + repoKey: sidebar "Version override", also used by autotag
+const DISMISSED_PREFIX = 'devAssist.dismissedTags:'; // + repoKey: commits whose offer to be tagged was closed
 const PRESET_MODELS_KEY = 'devAssist.presetModels'; // { [presetId]: { provider, model } } sidebar overrides
 const ATTACH_BOTH = 'diff+project';
 const ATTACHMENT_CHOICES = ['none', 'diff', 'project', ATTACH_BOTH]; // every value the attachments dropdown can hold
@@ -297,6 +299,8 @@ async function migrateSettings(context) {
     if (!models.gemini) await context.globalState.update(MODELS_KEY, { ...models, gemini: oldModel });
     await context.globalState.update(LEGACY_MODEL_KEY, undefined);
   }
+  // Which repository the shared override was meant for is unknown, so it is dropped.
+  if (context.globalState.get(LEGACY_VERSION_OVERRIDE_KEY) !== undefined) await context.globalState.update(LEGACY_VERSION_OVERRIDE_KEY, undefined);
 }
 
 function getAiSettings(context) {
@@ -391,6 +395,25 @@ async function activeRepo(context) {
   const chosen = context.workspaceState.get(REPO_KEY, '');
   const hit = repos.find((r) => r.root === chosen) || repos[0];
   return hit ? hit.root : null;
+}
+
+// Each repository has its own keys, so windows on different repositories never overwrite each other's values.
+const repoKey = (root) => (process.platform === 'win32' ? path.resolve(root).toLowerCase() : path.resolve(root));
+
+function getVersionOverride(context, root) {
+  return root ? context.globalState.get(VERSION_OVERRIDE_PREFIX + repoKey(root), '') : '';
+}
+
+function setVersionOverride(context, root, value) {
+  return context.globalState.update(VERSION_OVERRIDE_PREFIX + repoKey(root), value || undefined);
+}
+
+function getDismissed(context, root) {
+  return context.globalState.get(DISMISSED_PREFIX + repoKey(root), []);
+}
+
+function dismissOffer(context, root, hash) {
+  return context.globalState.update(DISMISSED_PREFIX + repoKey(root), [hash, ...getDismissed(context, root)].slice(0, 50));
 }
 
 /* ------------------------------ Git state ------------------------------ */
@@ -1848,9 +1871,9 @@ async function uploadOutputs(context, filePaths) {
 }
 
 /* ------------------------ Autotag / auto release ----------------------- */
-// Watches the repo's refs. When the latest commit equals its upstream (it has been pushed),
-// tags it vX.Y.Z, pushes the tag, then (optional) publishes a GitHub release from
-// output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md.
+// Watches the repo's refs. When the latest commit is pushed from this computer, tags it vX.Y.Z, pushes the
+// tag, then (optional) publishes a GitHub release from output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md.
+// A commit pushed before watching began is never tagged by itself: the user is offered a Tag button.
 class AutoRelease {
   constructor(context) {
     this.context = context;
@@ -1858,6 +1881,10 @@ class AutoRelease {
     this.timer = undefined;
     this.busy = false;
     this.handled = new Set(); // commit hashes already processed this session
+    this.since = 0; // when watching this.root began, in seconds: older pushes are not new
+    this.starting = false; // true until the first check after start()
+    this.again = false; // a check was asked for while another was running
+    this.onOverrideCleared = () => {};
   }
 
   async start() {
@@ -1872,25 +1899,23 @@ class AutoRelease {
       log('Autotag is on, but the workspace has no git repository, so nothing is being watched.');
       return;
     }
-    // After switching repositories, only commits pushed from now on are tagged: picking a repository in
-    // the sidebar must never tag or release what is already there.
-    if (this.root && this.root !== root) {
-      const st = await pushState(root);
-      if (st && st.pushed) this.handled.add(st.hash);
-    }
     this.root = root;
+    this.since = Math.floor(Date.now() / 1000);
+    this.starting = true;
     log(`Watching ${root} — autotag: on, auto releaselog: ${auto.autoRelease ? 'on' : 'off'} (title: ${auto.releaseTitle}).`);
     // Pushing updates refs/remotes/<remote>/<branch>; committing updates HEAD's branch ref.
     const pattern = new vscode.RelativePattern(root, '.git/{HEAD,packed-refs,refs/heads/**,refs/remotes/**}');
     this.watcher = vscode.workspace.createFileSystemWatcher(pattern);
-    const schedule = () => {
-      clearTimeout(this.timer);
-      this.timer = setTimeout(() => this.check(), 1500);
-    };
+    const schedule = () => this.schedule();
     this.watcher.onDidChange(schedule);
     this.watcher.onDidCreate(schedule);
     this.watcher.onDidDelete(schedule);
     schedule();
+  }
+
+  schedule() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.check(), 1500);
   }
 
   stop() {
@@ -1905,13 +1930,15 @@ class AutoRelease {
 
   async check() {
     if (this.busy) {
-      log('Check skipped: a previous check is still running.');
+      this.again = true;
+      log('Check postponed: a previous check is still running.');
       return;
     }
     if (!getAutomation(this.context).autoTag || !this.root) return;
     this.busy = true;
     try {
-      const root = this.root;
+      const { root, since, starting } = this;
+      this.starting = false;
       const st = await pushState(root);
       if (!st) {
         log('Check skipped: could not read push state (detached HEAD, no commits, or no remote branch known).');
@@ -1922,86 +1949,179 @@ class AutoRelease {
         return;
       }
       if (this.handled.has(st.hash)) {
-        log(`Check skipped: commit ${shortHash(st.hash)} was already processed in this session (reload the window to retry).`);
+        log(`Check skipped: commit ${shortHash(st.hash)} was already processed in this session.`);
+        return;
+      }
+      // Only a push made from this computer while DevAssist is watching is tagged without asking.
+      const pushed = await pushedAt(root, st.ref, st.hash);
+      const isNew = !!pushed && pushed >= since;
+      if (!isNew && pushed !== null && !(pushed && starting)) {
+        log(`Check skipped: commit ${shortHash(st.hash)} on ${st.remote}/${st.branch} is not a new push from this computer (pulled, or pushed earlier).`);
         return;
       }
       this.handled.add(st.hash);
-      log(`Checking pushed commit ${shortHash(st.hash)} on ${st.remote}/${st.branch}.`);
-
-      const auto = getAutomation(this.context);
-      const commits = await listCommits(root);
-      const subject = (commits.find((c) => c.hash === st.hash) || {}).subject || '';
-      const run = { head: st.hash }; // the HEAD we expect; moves forward when we commit the README
-
-      // 1. Tag (and release): only when a new tag is created for this commit.
-      // The sidebar's Version override wins over the commit message / package.json, like it does for presets.
-      const savedOverride = this.context.globalState.get(VERSION_OVERRIDE_KEY, '');
-      const override = normalizeVersion(savedOverride);
-      let version = '';
-      if (override) {
-        version = override;
-        log(`Using the Version override ${override} for the tag and release.`);
-      } else {
-        if (override === null) log(`Ignoring the Version override "${savedOverride}": it is not a valid version.`);
-        version = await versionFor(root, st.hash, commits);
-      }
-      if (!version) {
-        log('No vX.Y.Z in the commit message and no "version" in package.json; asking for a version.');
-        version = await promptForVersion(`No version was found for commit ${shortHash(st.hash)}.`);
-        log(version ? `Using the version entered by hand: ${version} (this run only).` : 'No version was entered, so tagging and the release are skipped.');
-      }
-      let tag = '';
-      let tagged = false;
-      if (version) {
-        tag = `v${version}`;
-        const existing = await tagTarget(root, tag);
-        if (existing && existing !== st.hash) {
-          log(`Tagging skipped: tag ${tag} already exists locally on a different commit (${shortHash(existing)}).`);
-          // Only worth a toast when this commit's own message names the version (e.g. a forgotten bump).
-          if (/\bv?\d+\.\d+\.\d+/.test(subject)) {
-            vscode.window.showWarningMessage(`DevAssist: tag ${tag} already exists on another commit, so the latest commit was not tagged.`);
-          }
-        } else if (await remoteHasTag(root, st.remote, tag)) {
-          log(`Tagging skipped: tag ${tag} is already on ${st.remote}, so no release is published for it.`);
-        } else {
-          try {
-            await createAndPushTag(root, st.remote, tag, st.hash, !!existing);
-            tagged = true;
-            log(`Tagged ${shortHash(st.hash)} as ${tag} and pushed it to ${st.remote}.`);
-            vscode.window.showInformationMessage(`DevAssist: tagged the latest commit ${tag} and pushed it to ${st.remote}.`);
-          } catch (err) {
-            log(`Failed to create or push tag ${tag}: ${err.message}`);
-            vscode.window.showErrorMessage(`DevAssist: could not create or push tag ${tag} — ${err.message}`);
-          }
-        }
-      }
-      if (!auto.autoRelease) log('Release step skipped: Auto releaselog is off.');
-      else if (!tagged) log('Release step skipped: no new tag was created for this commit.');
-      else await this.release(root, tag, version, subject);
+      if (isNew) {
+        log(`Checking pushed commit ${shortHash(st.hash)} on ${st.remote}/${st.branch}.`);
+        await this.tagCommit(root, st, await this.plan(root, st.hash), { release: getAutomation(this.context).autoRelease });
+      } else await this.offer(root, st);
     } catch (err) {
       log(`Unexpected error: ${err && err.stack ? err.stack : err}`);
     } finally {
       this.busy = false;
+      if (this.again) {
+        this.again = false;
+        this.schedule();
+      }
     }
   }
 
-  async release(root, tag, version, subject) {
-    const notesName = versionedName('RELEASE_NOTES.md', version);
-    const notesPath = path.join(root, 'output', tag, notesName);
-    let body;
-    try {
-      body = fs.readFileSync(notesPath, 'utf8');
-    } catch {
+  // The version a commit would get: the repository's Version override, then the commit message, then package.json.
+  // `conflict` is set when the first two name different versions.
+  async plan(root, hash) {
+    const commits = await listCommits(root);
+    const subject = (commits.find((c) => c.hash === hash) || {}).subject || '';
+    const saved = getVersionOverride(this.context, root);
+    const override = normalizeVersion(saved);
+    if (override === null) log(`Ignoring the Version override "${saved}": it is not a valid version.`);
+    const named = versionFromText(subject);
+    return {
+      subject, saved, override, named,
+      version: override || (await versionFor(root, hash, commits)),
+      conflict: !!override && !!named && override !== named
+    };
+  }
+
+  // Offers to tag a commit that was pushed while DevAssist was not watching. Changes nothing by itself.
+  async offer(root, st) {
+    const id = shortHash(st.hash);
+    if (getDismissed(this.context, root).includes(st.hash)) {
+      log(`No tag offered: the offer for commit ${id} was closed before.`);
+      return;
+    }
+    let mine = await versionTags(root, st.hash);
+    let remote;
+    if (!mine.length) {
       try {
-        body = fs.readFileSync(path.join(root, 'output', tag, 'RELEASE_NOTES.md'), 'utf8'); // notes saved before v0.8.3
-      } catch {
-        log(`Release skipped: ${notesPath} was not found. Run Change&ReleaseLog for this commit first.`);
-        vscode.window.showWarningMessage(
-          `DevAssist: no GitHub release created — output/${tag}/${notesName} was not found. Run Change&ReleaseLog for this commit first.`
-        );
+        remote = await remoteTags(root, st.remote);
+      } catch (err) {
+        log(`No tag offered for commit ${id}: could not read the tags on ${st.remote} (${err.message}).`);
+        return;
+      }
+      mine = await versionTags(root, st.hash, remote);
+    }
+    if (mine.length) {
+      log(`Nothing to tag: commit ${id} already has ${mine.join(', ')}.`);
+      return;
+    }
+    const plan = await this.plan(root, st.hash);
+    const versions = plan.conflict ? [plan.override, plan.named] : plan.version ? [plan.version] : [];
+    const free = [];
+    for (const v of versions) if (!remote.has(`v${v}`) && !(await tagTarget(root, `v${v}`))) free.push(v);
+    if (versions.length && !free.length) {
+      log(`No tag offered for commit ${id}: ${versions.map((v) => `v${v}`).join(' and ')} already on another commit.`);
+      return;
+    }
+    const buttons = ['Tag'];
+    if (getAutomation(this.context).autoRelease && free.some((v) => this.notesFile(root, v))) buttons.push('Tag and release');
+    const what = plan.conflict ? `Tag it v${plan.override} or v${plan.named}?` : plan.version ? `Tag it v${plan.version}?` : 'No version was found for it. Tag it?';
+    log(`Offering to tag commit ${id}, which was pushed without a version tag.`);
+    // Not awaited: the toast only resolves when it is dismissed, which would leave the check "running".
+    vscode.window.showInformationMessage(`DevAssist: ${path.basename(root)}: commit ${id} "${plan.subject}" was pushed without a version tag. ${what}`, ...buttons)
+      .then(async (pick) => {
+        if (pick) return this.tagCommit(root, st, plan, { release: pick === 'Tag and release', asked: true });
+        await dismissOffer(this.context, root, st.hash);
+        log(`The offer to tag commit ${id} was closed and will not be shown again.`);
+      })
+      .then(undefined, (err) => {
+        log(`Tagging commit ${id} failed: ${err.message}`);
+        vscode.window.showErrorMessage(`DevAssist: commit ${id} was not tagged. ${err.message}`);
+      });
+  }
+
+  // Tags a pushed commit and pushes the tag, then publishes a release if `release` is set.
+  // `asked`: the user clicked Tag, so every reason for not tagging is shown.
+  async tagCommit(root, st, plan, { release, asked }) {
+    const id = shortHash(st.hash);
+    const remote = await remoteTags(root, st.remote);
+    const mine = await versionTags(root, st.hash, remote);
+    let version = plan.version;
+    if (mine.length && !mine.includes(`v${version}`)) {
+      log(`Tagging skipped: commit ${id} already has ${mine.join(', ')}${version ? `, so it does not get v${version}` : ''}.`);
+      if (version && !mine.includes(version)) {
+        vscode.window.showWarningMessage(`DevAssist: commit ${id} in ${path.basename(root)} already has the version tag ${mine.join(', ')}, so it was not tagged v${version}.`);
+      }
+      return;
+    }
+    if (plan.conflict && !mine.length) {
+      const useOverride = `v${plan.override} (override)`;
+      const useNamed = `v${plan.named} (commit message)`;
+      const pick = await vscode.window.showWarningMessage(
+        `DevAssist: which version should commit ${id} in ${path.basename(root)} get?`,
+        { modal: true, detail: `The Version override is ${plan.override}, but the commit message is "${plan.subject}". Cancel to leave the commit untagged.` },
+        useOverride, useNamed
+      );
+      if (!pick) {
+        log(`Tagging skipped: no choice was made between the override ${plan.override} and ${plan.named} in the commit message.`);
+        return;
+      }
+      version = pick === useOverride ? plan.override : plan.named;
+    }
+    if (!version) {
+      log('No vX.Y.Z in the commit message and no "version" in package.json; asking for a version.');
+      version = await promptForVersion(`No version was found for commit ${id}.`);
+      if (!version) {
+        log('No version was entered, so tagging and the release are skipped.');
         return;
       }
     }
+    const tag = `v${version}`;
+    const existing = await tagTarget(root, tag);
+    if (existing && existing !== st.hash) {
+      log(`Tagging skipped: tag ${tag} already exists locally on a different commit (${shortHash(existing)}).`);
+      // Otherwise only worth a toast when this commit's own message names a version (e.g. a forgotten bump).
+      if (asked || plan.named) vscode.window.showWarningMessage(`DevAssist: tag ${tag} already exists on another commit, so commit ${id} was not tagged.`);
+      return;
+    }
+    if (remote.has(tag)) {
+      log(`Tagging skipped: tag ${tag} is already on ${st.remote}, so no release is published for it.`);
+      if (asked) vscode.window.showWarningMessage(`DevAssist: tag ${tag} is already on ${st.remote}, so commit ${id} was not tagged.`);
+      return;
+    }
+    try {
+      await createAndPushTag(root, st.remote, tag, st.hash, !!existing);
+    } catch (err) {
+      log(`Failed to create or push tag ${tag}: ${err.message}`);
+      vscode.window.showErrorMessage(`DevAssist: could not create or push tag ${tag} — ${err.message}`);
+      return;
+    }
+    log(`Tagged ${id} as ${tag} and pushed it to ${st.remote}.`);
+    vscode.window.showInformationMessage(`DevAssist: tagged commit ${id} in ${path.basename(root)} as ${tag} and pushed it to ${st.remote}.`);
+    // An override is for one tag. One typed since then is meant for the next.
+    if (plan.saved && getVersionOverride(this.context, root) === plan.saved) {
+      await setVersionOverride(this.context, root, '');
+      log(`Cleared the Version override ${plan.saved} for ${root}.`);
+      this.onOverrideCleared(root);
+    }
+    if (release) await this.release(root, tag, version, plan.subject);
+    else log('Release step skipped: not turned on or not chosen.');
+  }
+
+  // The saved release notes for a version, or '' when there are none.
+  notesFile(root, version) {
+    return [versionedName('RELEASE_NOTES.md', version), 'RELEASE_NOTES.md'] // the second: saved before v0.8.3
+      .map((name) => path.join(root, 'output', `v${version}`, name))
+      .find((file) => fs.existsSync(file)) || '';
+  }
+
+  async release(root, tag, version, subject) {
+    const notesPath = this.notesFile(root, version);
+    if (!notesPath) {
+      const wanted = `output/${tag}/${versionedName('RELEASE_NOTES.md', version)}`;
+      log(`Release skipped: ${wanted} was not found in ${root}. Run Change&ReleaseLog for this commit first.`);
+      vscode.window.showWarningMessage(`DevAssist: no GitHub release created — ${wanted} was not found. Run Change&ReleaseLog for this commit first.`);
+      return;
+    }
+    const body = fs.readFileSync(notesPath, 'utf8');
     const repo = await githubRepo(root);
     if (!repo) {
       log('Release skipped: the origin remote is not a GitHub repository.');
@@ -2361,7 +2481,7 @@ class SidebarProvider {
           this.refreshGit();
           break;
         case 'versionOverride':
-          await this.context.globalState.update(VERSION_OVERRIDE_KEY, String(msg.value || '').trim());
+          if ((await workspaceRepos()).some((r) => r.root === msg.root)) await setVersionOverride(this.context, msg.root, String(msg.value || '').trim());
           break;
         case 'refreshGit':
           await workspaceRepos(true);
@@ -2564,6 +2684,11 @@ class SidebarProvider {
     });
   }
 
+  // Empties the Version override field if it is showing this repository.
+  overrideCleared(root) {
+    if (this.view) this.view.webview.postMessage({ type: 'overrideCleared', root });
+  }
+
   refresh() {
     if (!this.view) return;
     const presets = listPresets(this.presetsDir);
@@ -2584,6 +2709,7 @@ class SidebarProvider {
         ...gitStatusText(this.gitState),
         repos: this.gitState ? this.gitState.repos : [],
         root: (this.gitState && this.gitState.root) || '',
+        versionOverride: getVersionOverride(this.context, this.gitState && this.gitState.root),
         commits: this.gitState ? this.gitState.commits.map((c) => ({ hash: c.hash, label: `${c.short} ${c.subject}` })) : []
       }
     });
@@ -2599,6 +2725,7 @@ function activate(context) {
   const sidebar = new SidebarProvider(context, store);
   migrateSettings(context);
   const release = new AutoRelease(context);
+  release.onOverrideCleared = (root) => sidebar.overrideCleared(root);
   const cleanWatcher = new CleanWatcher(context);
   cleanWatcher.start(); // only reports on commits, so unlike the automation it need not wait
   sidebar.onSettingsSaved = () => { release.start(); cleanWatcher.start(); };
