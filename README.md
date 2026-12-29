@@ -9,6 +9,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - **Portfolio highlights**: click **Run** on `PortfolioHighlights` to turn a project's changelogs into a draft of its best work for your portfolio website, with before and after pictures or diagrams.
 - **Choice of provider**: use Google Gemini, Claude Code, OpenRouter, Groq, Mistral, GitHub Models or a custom OpenAI-compatible endpoint.
 - **Logs for all versions**: generate changelogs, release notes or both for every version in the repository's history.
+- **Resend logs**: send saved release notes to GitHub releases, and saved changelogs to Azure, again.
 - **Multiple repositories**: when the workspace holds more than one git repository, pick which one DevAssist works on.
 - **Saved text**: paste text or upload `.txt` files, then list, open, search and delete them.
 - **Git status**: the sidebar shows the branch and the files and lines changed since the last push.
@@ -27,7 +28,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - For the profile presets, a public GitHub profile with at least one public repository. No GitHub sign-in is needed.
 - To clean new files and generated pictures, Python 3.10 or later. No Python packages are needed.
 - For portfolio highlights, a website that offers `/api/projects`, `/api/technologies` and `/api/changelog`, as [Portfolio-Website](https://github.com/GLUR-DEV/Portfolio-Website) does, and the Azure upload requirements below. Pictures also need Chrome or Edge, and screenshots need a set-up file in the project.
-- For releases, a GitHub `origin` remote and a GitHub account.
+- For releases, a GitHub `origin` remote and a GitHub account that can write to it.
 - For Azure upload, a Microsoft account with access to a storage account and the Storage Blob Data Contributor role on it.
 
 ## Installation
@@ -269,6 +270,21 @@ Your account needs the Storage Blob Data Contributor role on the storage account
 
 Uploads happen automatically after a preset saves matching files. **Generate all** asks before the run whether to upload its files. A failed upload is retried once.
 
+### Resend logs
+
+Use this after correcting a saved log, or when a release or upload is missing. It works without **Auto releaselog** and with the Azure upload set to **Don't send**.
+
+1. Click **Resend logs…** in the sidebar, or run **DevAssist: Resend Logs**.
+2. Tick the logs to send. The list shows what is in the active repository's `output/vX.Y.Z/` folders, newest version first. The icon on a row opens the file.
+3. For changelogs, choose the Azure container the first time. It is remembered for this repository, because changelog names don't include the project. The storage account is the one in Settings, and choosing another there makes DevAssist ask for the container again.
+4. Check the summary and click **Resend**. **Change container** picks another container.
+
+- **Release logs** go to GitHub. An existing release gets the new notes and keeps its title, link, date and files. A missing release is created, titled as set under **Release title**, and is marked **Latest** only if its version is higher than every published one.
+- **Changelogs** go to Azure and replace a file with the same name, whatever **Overwrite existing files** says.
+- **Skipped**: versions without a tag on GitHub, versions with only a draft release, and empty files. No tags are created.
+- **Problems**: a failed file is tried once more, and the rest continues. If access is refused, nothing more is sent to that destination. The message at the end offers **Retry failed**.
+- Cancelling stops before the next file. What was already sent stays.
+
 ### Save and find text
 
 In the sidebar, open **New prompt**, enter a title and text, choose a provider, model and attachments, then click **Save**. An unsaved title and text are kept while you use other sidebar views, and the closed dropdown shows **Draft**. **Upload .txt** adds files using the same three choices. Saved items can be searched by title or content, opened and deleted. They have no **Run** button.
@@ -309,6 +325,7 @@ The form has four dropdowns, with README location, GitHub username and Portfolio
 | Below the dropdowns | Portfolio website | Where `PortfolioHighlights` reads your projects and changelogs | `https://glursolutions.com` |
 | Under each preset | Attachments | What the preset sends | Set by the preset |
 | Under each preset | Model row | Provider and model override | Set by the preset |
+| Resend logs | Azure container | Container for resent changelogs, saved per repository | Asked the first time |
 | Sidebar | Version | Version for presets. A typed one is also used for tags and releases, saved per repository and cleared after tagging | Newest version tag on the branch |
 
 Default models:
@@ -338,7 +355,7 @@ Default models:
 - `providers.js`: provider list and OpenAI-compatible requests.
 - `gemini.js`: Gemini API requests.
 - `git.js`: git diffs, versions, tags and file collection.
-- `github.js`: GitHub release creation.
+- `github.js`: GitHub release creation and updates.
 - `profile.js`: public GitHub profile data, and the images for profile READMEs.
 - `portfolio.js`: the portfolio website's projects and changelogs, and the highlight drafts.
 - `screenshots.js`: runs old versions of a project and plans, takes and checks the highlight pictures.

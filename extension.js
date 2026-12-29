@@ -10,7 +10,7 @@ const {
 } = require('./git');
 const { PROVIDERS, getProvider, generate } = require('./providers');
 const { findClaude, authStatus, AUTH_ENV } = require('./claudecode');
-const { createRelease } = require('./github');
+const { createRelease, listReleases, updateReleaseNotes } = require('./github');
 const azure = require('./azure');
 const profile = require('./profile');
 const portfolio = require('./portfolio');
@@ -1919,6 +1919,319 @@ async function uploadOutputs(context, filePaths) {
   if (failed.length) vscode.window.showWarningMessage(`DevAssist: could not send to Azure after retrying: ${failed.join('; ')}`);
 }
 
+/* ----------------------------- Resend logs ----------------------------- */
+// Sends saved logs again: release logs to GitHub releases, changelogs to Azure. Automatic uploads and releases
+// don't use this code.
+const RESEND_CONTAINER_PREFIX = 'devAssist.resendContainer:'; // + repoKey: { accountUrl, container } for this repository's changelogs
+const LOG_KINDS = [
+  { file: 'CHANGELOG.md', label: 'Changelog', to: 'Azure' },
+  { file: 'RELEASE_NOTES.md', label: 'Release log', to: 'GitHub' }
+];
+
+// Generate all and Resend logs use the same files, so only one of them runs at a time.
+let logsJob = '';
+async function oneLogsJob(name, task) {
+  if (logsJob) return vscode.window.showWarningMessage(`DevAssist: ${logsJob} is still running.`);
+  logsJob = name;
+  try {
+    return await task();
+  } finally {
+    logsJob = '';
+  }
+}
+
+// The logs in <root>/output/vX.Y.Z/, newest version first: [{ version, label, to, path, name }]. `name` always holds the
+// version; files saved before v0.8.3 don't, and are only used when there is no newer one.
+function savedLogs(root) {
+  const dir = path.join(root, 'output');
+  let folders;
+  try {
+    folders = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && /^v/.test(d.name) && normalizeVersion(d.name));
+  } catch {
+    return []; // no output folder yet
+  }
+  const logs = [];
+  for (const version of folders.map((d) => d.name.slice(1)).sort((a, b) => compareVersions(b, a))) {
+    for (const { file, label, to } of LOG_KINDS) {
+      const name = versionedName(file, version);
+      const found = [name, file].map((n) => path.join(dir, `v${version}`, n)).find((p) => fs.existsSync(p));
+      if (found) logs.push({ version, label, to, path: found, name });
+    }
+  }
+  return logs;
+}
+
+// Resolves the ticked logs, or [] when closed.
+function pickLogs(root, logs) {
+  const open = { iconPath: new vscode.ThemeIcon('go-to-file'), tooltip: 'Open this file' };
+  const items = [];
+  logs.forEach((entry, i) => {
+    if (!i || logs[i - 1].version !== entry.version) items.push({ label: `v${entry.version}`, kind: vscode.QuickPickItemKind.Separator });
+    items.push({ label: `v${entry.version} ${entry.label}`, description: `→ ${entry.to}`, buttons: [open], entry });
+  });
+  return new Promise((resolve) => {
+    const qp = vscode.window.createQuickPick();
+    qp.title = `DevAssist: resend logs of ${path.basename(root)}`;
+    qp.placeholder = 'Tick the logs to resend, or type to filter, e.g. 1.7 or changelog';
+    qp.canSelectMany = true;
+    qp.ignoreFocusOut = true; // stays open while a log is read
+    qp.items = items;
+    qp.onDidTriggerItemButton(async ({ item }) => {
+      try {
+        await vscode.window.showTextDocument(vscode.Uri.file(item.entry.path), { preview: true, preserveFocus: true });
+      } catch (err) {
+        vscode.window.showErrorMessage(`DevAssist: could not open ${path.basename(item.entry.path)}: ${err.message}`);
+      }
+    });
+    qp.onDidAccept(() => {
+      resolve(qp.selectedItems.map((i) => i.entry));
+      qp.hide();
+    });
+    qp.onDidHide(() => {
+      resolve([]); // does nothing after an accept
+      qp.dispose();
+    });
+    qp.show();
+  });
+}
+
+// The files are sent as they are on disk, so unsaved edits must be saved first. False = don't send.
+async function logsSaved(logs) {
+  const same = (a, b) => path.relative(a, b) === ''; // ignores case on Windows
+  const unsaved = vscode.workspace.textDocuments.filter((d) => d.isDirty && d.uri.scheme === 'file' && logs.some((l) => same(l.path, d.uri.fsPath)));
+  if (!unsaved.length) return true;
+  const names = unsaved.map((d) => path.basename(d.uri.fsPath)).join(', ');
+  const pick = await vscode.window.showWarningMessage('DevAssist: save your changes before resending?', { modal: true, detail: `Unsaved: ${names}` }, 'Save and continue');
+  if (!pick) return false;
+  for (const d of unsaved) {
+    if (await d.save()) continue;
+    vscode.window.showErrorMessage(`DevAssist: ${path.basename(d.uri.fsPath)} could not be saved, so nothing was sent.`);
+    return false;
+  }
+  return true;
+}
+
+// Asks for one of the account's containers, `first` at the top. '' when closed; throws when they can't be listed.
+async function pickContainer(target, root, first) {
+  const names = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'DevAssist: loading Azure containers…' }, () => azure.listContainers(target)
+  );
+  if (!names.length) throw new Error('The storage account has no containers. Create one in Settings.');
+  const sorted = names.includes(first) ? [first, ...names.filter((n) => n !== first)] : names;
+  const pick = await vscode.window.showQuickPick(sorted, {
+    title: `DevAssist: Azure container for the changelogs of ${path.basename(root)}`,
+    placeHolder: 'Remembered for this repository. Automatic uploads keep using the container in Settings.',
+    ignoreFocusOut: true
+  });
+  return pick || '';
+}
+
+async function resendLogs(context, root) {
+  if (!root) return vscode.window.showWarningMessage('DevAssist: no git repository was found in this workspace.');
+  const saved = savedLogs(root);
+  if (!saved.length) return vscode.window.showInformationMessage(`DevAssist: ${path.basename(root)} has no saved logs in output/. Run Change&ReleaseLog first.`);
+  let logs = await pickLogs(root, saved);
+  if (!logs.length || !(await logsSaved(logs))) return;
+
+  // Something is missing for one destination: offers the other one, if it has logs too. False = stop.
+  const without = async (to, reason, fix) => {
+    const rest = logs.filter((l) => l.to !== to);
+    const onlyRest = to === 'Azure' ? 'Send release logs only' : 'Send changelogs only';
+    log(`Resend: ${to} can't be used: ${reason}`);
+    const pick = await vscode.window.showWarningMessage(
+      `DevAssist: the ${to === 'Azure' ? 'changelogs' : 'release logs'} can't be sent to ${to}.`,
+      { modal: true, detail: reason }, ...(fix ? [fix] : []), ...(rest.length ? [onlyRest] : [])
+    );
+    if (pick && pick === fix) vscode.commands.executeCommand('devAssist.openSettings', 'azure');
+    if (pick !== onlyRest) return false;
+    logs = rest;
+    return true;
+  };
+  const goesTo = (to) => logs.some((l) => l.to === to);
+
+  let repo = '';
+  if (goesTo('GitHub')) {
+    repo = await githubRepo(root);
+    if (!repo && !(await without('GitHub', 'The origin remote is not a GitHub repository.'))) return;
+  }
+  const az = getAzureSettings(context);
+  const containerKey = RESEND_CONTAINER_PREFIX + repoKey(root);
+  let target;
+  let container = '';
+  if (goesTo('Azure')) {
+    try {
+      target = azureTarget(az.accountUrl, az.tenantId);
+      const known = context.globalState.get(containerKey);
+      container = known && known.accountUrl === az.accountUrl ? known.container : await pickContainer(target, root, az.container);
+      if (!container) return;
+    } catch (err) {
+      if (!(await without('Azure', err.message, 'Open Settings'))) return;
+    }
+  }
+
+  for (;;) {
+    const versions = (to) => logs.filter((l) => l.to === to).map((l) => `v${l.version}`).join(', ');
+    const detail = [`Repository: ${root}`];
+    if (goesTo('GitHub')) detail.push(`GitHub releases (${repo})\nRelease logs: ${versions('GitHub')}`);
+    if (goesTo('Azure')) detail.push(`Azure container "${container}" (${new URL(az.accountUrl).hostname})\nChangelogs: ${versions('Azure')}`);
+    detail.push('Existing release notes and files with the same name are replaced.');
+    const pick = await vscode.window.showWarningMessage(
+      `DevAssist: resend ${logs.length} log(s) of ${path.basename(root)}?`,
+      { modal: true, detail: detail.join('\n\n') }, 'Resend', ...(goesTo('Azure') ? ['Change container'] : [])
+    );
+    if (!pick) return;
+    if (pick === 'Resend') break;
+    try {
+      container = (await pickContainer(target, root, container)) || container;
+    } catch (err) {
+      await vscode.window.showErrorMessage('DevAssist: the containers could not be loaded.', { modal: true, detail: err.message });
+    }
+  }
+  if (goesTo('Azure')) await context.globalState.update(containerKey, { accountUrl: az.accountUrl, container });
+  await sendLogs(context, { root, repo, target, container }, logs);
+}
+
+// GitHub: returns a function that sends one release log and resolves 'updated' or 'created', or { skipped: reason }.
+async function githubSender(context, { root, repo }) {
+  const token = (await vscode.authentication.getSession('github', ['repo'], { createIfNone: true })).accessToken;
+  const tags = await tryTwice('reading the tags', () => remoteTags(root, 'origin'));
+  let releases = await tryTwice('reading the releases', () => listReleases({ token, repo }));
+  return async ({ version }, body) => {
+    const names = [`v${version}`, version];
+    if (!releases) releases = await listReleases({ token, repo });
+    const mine = releases.filter((r) => names.includes(r.tag));
+    const published = mine.find((r) => !r.draft);
+    const tag = names.find((t) => tags.has(t));
+    if (!tag) return { skipped: 'no tag on GitHub' }; // GitHub would create the tag on the newest commit
+    if (!published && mine.length) return { skipped: 'only a draft release on GitHub' };
+    if (published) {
+      await updateReleaseNotes({ token, repo, id: published.id, body });
+      return 'updated';
+    }
+    let name = tag;
+    if (getAutomation(context).releaseTitle === 'commit') {
+      try {
+        name = (await git(root, ['log', '-1', '--no-color', '--format=%s', tags.get(tag)])).trim() || tag;
+      } catch { /* the tagged commit was never fetched: use the tag */ }
+    }
+    const others = releases.filter((r) => !r.draft).map((r) => normalizeVersion(r.tag)).filter(Boolean);
+    const latest = others.every((v) => compareVersions(version, v) > 0);
+    releases = null; // read again afterwards: also when this fails, because GitHub may have created it all the same
+    await createRelease({ token, repo, tag, name, body, latest });
+    return 'created';
+  };
+}
+
+// Azure: the same for one changelog, resolving 'added' or 'replaced'.
+async function azureSender(context, { target, container }) {
+  await target.getToken(); // signs in before the first file
+  return async ({ name }, content) => {
+    const blob = { target, container, name, content };
+    if ((await azure.uploadBlob({ ...blob, overwrite: false })) === 'uploaded') return 'added';
+    await azure.uploadBlob({ ...blob, overwrite: true });
+    return 'replaced';
+  };
+}
+
+// Runs `task`, and once more if it fails. No second try when access is refused or the repository or container is
+// not found, as `err.statusCode` tells.
+const NO_ACCESS = [401, 403, 404];
+async function tryTwice(what, task) {
+  try {
+    return await task();
+  } catch (err) {
+    log(`Resend: ${what} failed: ${err.message}`);
+    if (NO_ACCESS.includes(err.statusCode)) throw err;
+    log(`Resend: trying ${what} again.`);
+    return task();
+  }
+}
+
+const sendProblem = (to, err) => (to === 'GitHub' && err.statusCode === 404
+  ? 'GitHub did not find the repository or release, or your account cannot change it' : err.message);
+
+// Sends the logs, oldest version first so that the newest release ends up as "Latest", then shows one summary.
+async function sendLogs(context, where, logs) {
+  const done = []; // { entry, result }
+  const skipped = []; // { entry, reason }
+  const failed = []; // { entry, reason }
+  const title = (entry) => `v${entry.version} ${entry.label.toLowerCase()}`;
+  let cancelled = false;
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'DevAssist: resending logs', cancellable: true },
+    async (progress, token) => {
+      for (const [to, connect] of [['GitHub', githubSender], ['Azure', azureSender]]) {
+        const jobs = logs.filter((l) => l.to === to).sort((a, b) => compareVersions(a.version, b.version));
+        if (!jobs.length || token.isCancellationRequested) continue;
+        progress.report({ message: `connecting to ${to}…` });
+        let send;
+        let stop = ''; // why nothing more is sent to this destination
+        try {
+          send = await connect(context, where);
+        } catch (err) {
+          stop = sendProblem(to, err);
+          log(`Resend: could not connect to ${to}: ${stop}`);
+        }
+        for (const entry of jobs) {
+          if (token.isCancellationRequested) break;
+          if (stop) {
+            failed.push({ entry, reason: stop });
+            continue;
+          }
+          progress.report({ message: `${title(entry)} → ${to}`, increment: 100 / logs.length });
+          try {
+            const content = fs.readFileSync(entry.path, 'utf8');
+            const result = content.trim() ? await tryTwice(title(entry), () => send(entry, content)) : { skipped: 'the file is empty' };
+            if (result.skipped) skipped.push({ entry, reason: result.skipped });
+            else done.push({ entry, result });
+            log(`Resend: ${title(entry)} → ${to}: ${result.skipped ? `skipped, ${result.skipped}` : result}.`);
+          } catch (err) {
+            failed.push({ entry, reason: sendProblem(to, err) });
+            log(`Resend: ${title(entry)} was not sent: ${err.message}`);
+            if (NO_ACCESS.includes(err.statusCode)) {
+              stop = sendProblem(to, err);
+              log(`Resend: nothing more is sent to ${to}.`);
+            }
+          }
+        }
+      }
+      cancelled = token.isCancellationRequested;
+    }
+  );
+
+  const parts = [`resent ${done.length} of ${logs.length} log(s).`];
+  for (const to of ['GitHub', 'Azure']) {
+    const counts = ['updated', 'created', 'replaced', 'added']
+      .map((r) => [done.filter((d) => d.entry.to === to && d.result === r).length, r]).filter(([n]) => n).map(([n, r]) => `${n} ${r}`);
+    if (counts.length) parts.push(`${to}: ${counts.join(', ')}.`);
+  }
+  const some = (list) => list.slice(0, 3).map((x) => `${title(x.entry)} (${x.reason.replace(/\.$/, '')})`).join(', ') + (list.length > 3 ? ` and ${list.length - 3} more` : '');
+  if (skipped.length) parts.push(`Skipped: ${some(skipped)}.`);
+  if (failed.length) parts.push(`Failed: ${some(failed)}.`);
+  const left = logs.length - done.length - skipped.length - failed.length;
+  if (cancelled) parts.push(left ? `Cancelled, ${left} not sent.` : 'Cancelled.');
+  log(`Resend: ${parts.join(' ')}`);
+  // Not awaited: the message stays until it is closed, which would block the next run.
+  showResendResult(context, where, `DevAssist: ${parts.join(' ')}`, {
+    failed: failed.map((f) => f.entry), warn: !!(failed.length || skipped.length), released: done.some((d) => d.entry.to === 'GitHub')
+  }).catch((err) => log(`Resend: ${err.message}`));
+}
+
+async function showResendResult(context, where, text, { failed, warn, released }) {
+  const show = warn ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+  const buttons = [...(failed.length ? ['Retry failed'] : []), ...(released ? ['Open releases'] : []), 'Details'];
+  for (;;) {
+    const pick = await show(text, ...buttons);
+    if (pick === 'Retry failed') {
+      await oneLogsJob('Resend logs', async () => { if (await logsSaved(failed)) await sendLogs(context, where, failed); });
+      return;
+    }
+    if (pick === 'Open releases') vscode.env.openExternal(vscode.Uri.parse(`https://github.com/${where.repo}/releases`));
+    else if (pick === 'Details') channel.show();
+    if (!pick || !failed.length) return; // with failures the message comes back, so that they can still be retried
+  }
+}
+
 /* ------------------------ Autotag / auto release ----------------------- */
 // Watches the repo's refs. When the latest commit is pushed from this computer, tags it vX.Y.Z, pushes the
 // tag, then (optional) publishes a GitHub release from output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md.
@@ -2439,7 +2752,6 @@ class SidebarProvider {
     this.onSettingsSaved = () => {};
     this.onRepoChanged = () => {};
     this.onOpened = () => {};
-    this.bulkRunning = false;
   }
 
   // Re-reads repo detection and the commit list, then updates the sidebar.
@@ -2577,19 +2889,12 @@ class SidebarProvider {
           await this.refreshGit();
           this.onRepoChanged();
           break;
-        case 'generateAll': {
-          if (this.bulkRunning) {
-            vscode.window.showWarningMessage('DevAssist: logs are already being generated.');
-            return;
-          }
-          this.bulkRunning = true;
-          try {
-            await generateAllLogs(this.context, this.presetsDir, await activeRepo(this.context), String(msg.kind || ''));
-          } finally {
-            this.bulkRunning = false;
-          }
+        case 'generateAll':
+          await oneLogsJob('Generate all', async () => generateAllLogs(this.context, this.presetsDir, await activeRepo(this.context), String(msg.kind || '')));
           break;
-        }
+        case 'resendLogs':
+          await vscode.commands.executeCommand('devAssist.resendLogs');
+          break;
         case 'setPresetModel': {
           if (!listPresets(this.presetsDir).some((p) => p.id === msg.id)) return;
           const provider = PROVIDERS.some((p) => p.id === msg.provider) ? msg.provider : '';
@@ -2865,6 +3170,7 @@ function activate(context) {
       const presetText = fs.readFileSync(path.join(sidebar.presetsDir, preset.id), 'utf8');
       if (ai) await onePortfolioRun(async () => retakePictures(context, presetText, ai, await activeRepo(context)));
     }),
+    command('devAssist.resendLogs', () => oneLogsJob('Resend logs', async () => resendLogs(context, await activeRepo(context)))),
     command('devAssist.inspectNewFiles', async () => {
       await inspectNewFiles(context);
       sidebar.refreshGit();

@@ -364,6 +364,8 @@ function getHtml(cspSource) {
       <button id="generateAll" class="secondary fit" type="button">Generate all</button>
     </div>
     <span class="hint">Regenerates output/vX.Y.Z/ for every version in this repository's history. You confirm before anything is sent.</span>
+    <button id="resendLogs" class="secondary" type="button">Resend logs…</button>
+    <span class="hint">Sends saved release logs to GitHub releases and changelogs to Azure again. You choose which ones and confirm first.</span>
     <button id="inspectNew" class="secondary" type="button">Inspect new files</button>
     <span class="hint">Lists hidden characters and image metadata in files that are not in the last commit. You confirm before anything is cleaned.</span>
   </div>
@@ -562,6 +564,7 @@ function getHtml(cspSource) {
     sel.value = git.root || '';
     $('repoRow').hidden = (git.repos || []).length < 2;
     $('generateAll').disabled = !git.inRepo;
+    $('resendLogs').disabled = !git.inRepo;
   }
   $('repo').addEventListener('change', function () {
     $('commit').value = 'uncommitted';
@@ -572,6 +575,7 @@ function getHtml(cspSource) {
     showVersion();
     vscode.postMessage({ type: 'setRepo', root: $('repo').value });
   });
+  $('resendLogs').addEventListener('click', function () { vscode.postMessage({ type: 'resendLogs' }); });
   $('generateAll').addEventListener('click', function () { vscode.postMessage({ type: 'generateAll', kind: $('allKind').value }); });
 
   function renderCommits(git) {
