@@ -7,6 +7,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - **Presets**: click **Run** on `CommitMessage`, `Change&ReleaseLog`, `CreateReadme` or `UpdateReadme` to send its prompt, with a git diff or project files, to an AI provider.
 - **Profile README**: click **Run** on `CreateProfileReadme` or `UpdateProfileReadme` to design or correct the README on your GitHub profile.
 - **Portfolio highlights**: click **Run** on `PortfolioHighlights` to turn a project's changelogs into a draft of its best work for your portfolio website, with before and after pictures or diagrams.
+- **Code map**: turn a repository's last commit into a 3D map of its files, classes and links for your portfolio website.
 - **Choice of provider**: use Google Gemini, Claude Code, OpenRouter, Groq, Mistral, GitHub Models or a custom OpenAI-compatible endpoint.
 - **Logs for all versions**: generate changelogs, release notes or both for every version in the repository's history.
 - **Resend logs**: send saved release notes to GitHub releases, and saved changelogs to Azure, again.
@@ -280,6 +281,36 @@ Every request holds the whole project and asks for comments on up to eight files
 
 With **Check new files before commit** on, a commit that has new files without comments stops, in VS Code and in a terminal. Click **Comment new files** or **Mark as done** in VS Code, then stage and commit again. It only covers files that can be commented and are not in the last commit. `git commit --no-verify` skips it. It shares its hook with **Clean new files**, which runs first, but either works without the other.
 
+### Generate a code map
+
+Run **DevAssist: Generate Code Map** from the Command Palette. It reads the active repository's last commit on your computer, without an AI model, and shows a preview. Nothing is sent until you click **Publish**.
+
+1. Once, create a container named `codemaps` in your storage account with the anonymous access level **Blob**. Create it in the Azure portal, because containers created by DevAssist are private.
+2. Choose the storage account under **Azure upload** in Settings. Uploading logs can stay off.
+3. Commit and push your work, then run the command. The first time, pick which project on your website the repository belongs to.
+4. Check the notes at the top of the preview and the files beside it. Drag to turn the map, scroll to zoom, and click a file to see its links.
+5. Click **Publish**. The map is saved as `codemaps/<project>.json` and replaces the last one.
+
+- The repository must be public on GitHub, because the map shows file, class and function names and links to the source.
+- C#, JavaScript and Python are read by a real parser. Razor, HTML, CSS and SQL are read by simpler rules. TypeScript is not supported yet.
+- When a name could mean more than one file, no link is made.
+- Libraries, minified files, build output, EF Core migrations, designer files, folders named `vendor`, and files and folders starting with a dot are always left out. A map holds up to 400 files.
+- After **Auto releaselog** publishes a release, DevAssist offers to make a new map. **Don't ask for this repository** turns that off.
+
+To leave out more files or add links that can't be found in the code, create `.devassist/codemap.json` in the project. The file in your working folder is used, so it need not be committed.
+
+```json
+{
+  "ignore": ["Reference/", "*.test.js"],
+  "links": [
+    { "from": "public/content.js", "to": "src/worker.js", "label": "fetches /api/projects" }
+  ]
+}
+```
+
+- `ignore`: files or folders. `*` stands for any part of a name and `**` for any folders. Without a slash inside it, a pattern counts in every folder.
+- `links`: paths from the root of the repository, with an optional label of up to 80 characters.
+
 ### Upload logs to Azure
 
 1. In Settings, open **Azure upload** and set **Send generated logs to Azure**.
@@ -383,6 +414,7 @@ Default models:
 - `github.js`: GitHub release creation and updates.
 - `profile.js`: public GitHub profile data, and the images for profile READMEs.
 - `portfolio.js`: the portfolio website's projects and changelogs, and the highlight drafts.
+- `codemap/`: reads the source files (`languages.js`), finds the links (`links.js`), places the files in 3D (`layout.js`) and shows the preview (`preview.js`). `codemap/parsers/` holds unmodified files from [Tree-sitter](https://github.com/tree-sitter/tree-sitter), under the MIT license.
 - `screenshots.js`: runs old versions of a project and plans, takes and checks the highlight pictures.
 - `diagrams.js`: checks and draws the diagrams for changes with nothing to see.
 - `fonts/`: the fonts of the diagrams, [Bricolage Grotesque](https://github.com/ateliertriay/bricolage) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), under the SIL Open Font License.

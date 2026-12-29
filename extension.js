@@ -14,6 +14,8 @@ const { createRelease, listReleases, updateReleaseNotes } = require('./github');
 const azure = require('./azure');
 const profile = require('./profile');
 const portfolio = require('./portfolio');
+const codemap = require('./codemap');
+const { previewHtml } = require('./codemap/preview');
 const screenshots = require('./screenshots');
 const { findBrowser } = require('./browser');
 const { TaskBoardLink } = require('./taskboard');
@@ -218,6 +220,7 @@ const GITHUB_USER_KEY = 'devAssist.githubUser'; // whose profile the profile pre
 const usesVersion = (id) => [RELEASE_PRESET, COMMIT_PRESET, README_PRESET, CREATE_README_PRESET].some((name) => isPreset(id, name)); // these need a version
 const PORTFOLIO_PRESET = 'PortfolioHighlights.txt'; // gets the published changelogs, returns highlights for the portfolio website's admin
 const PORTFOLIO_SITE_KEY = 'devAssist.portfolioSite'; // '' = portfolio.DEFAULT_SITE
+const CODEMAP_OFF_KEY = 'devAssist.codeMapOff'; // 'owner/name' in lower case, for repositories whose releases don't offer a new code map
 const PORTFOLIO_REPOS_KEY = 'devAssist.portfolioRepos'; // { ['owner/name' in lower case]: { slug, toVersion } | { off: true } }
 const PICTURE_COMMANDS_KEY = 'devAssist.pictureCommands'; // { [repository folder]: hash of the .devassist folder whose commands were allowed }
 const SOURCE_MIN = 0.5; // how sure a guessed commit must be before its version is photographed
@@ -1151,7 +1154,7 @@ async function choosePortfolioProject(context, site, repo, token) {
 async function portfolioTarget(context, root) {
   if (!root) { vscode.window.showWarningMessage('DevAssist: no git repository was found in this workspace.'); return null; }
   const repo = await githubRepo(root);
-  if (!repo) { vscode.window.showWarningMessage('DevAssist: portfolio highlights need a repository with a GitHub origin remote.'); return null; }
+  if (!repo) { vscode.window.showWarningMessage('DevAssist: this needs a repository with a GitHub origin remote.'); return null; }
   const site = portfolio.siteOrigin(context.globalState.get(PORTFOLIO_SITE_KEY, ''));
   const az = getAzureSettings(context);
   if (site && az.accountUrl) return { repo, site, az };
@@ -1510,6 +1513,119 @@ async function remindPortfolio(context, repo, tag) {
   const pick = await vscode.window.showInformationMessage(`DevAssist: ${tag} is out. Look for portfolio highlights in it?`, 'Draft highlights', "Don't ask for this repository");
   if (pick === 'Draft highlights') await vscode.commands.executeCommand('devAssist.draftHighlights');
   else if (pick) await savePortfolioRepo(context, repo, { ...entry, off: true });
+}
+
+/* ------------------------------- Code map ------------------------------ */
+let codeMapRunning = false;
+
+// Reads the last commit, shows the map in a tab, and sends it to Azure when Publish is clicked there.
+async function codeMap(context, root) {
+  const target = await portfolioTarget(context, root);
+  if (!target) return;
+  const { repo, site, az } = target;
+  const entry = portfolioRepo(context, repo);
+  try {
+    let { slug } = entry;
+    if (!slug) {
+      slug = await portfolioProgress('reading your portfolio projects', (token) => choosePortfolioProject(context, site, repo, token));
+      if (!slug) return;
+      if (entry.off) await savePortfolioRepo(context, repo, { slug, off: true }); // choosing here must not turn the highlight reminders on
+    }
+    const made = await portfolioProgress('making the code map', async (token) => {
+      const config = codemap.readConfig(root);
+      try {
+        await profile.api(`/repos/${repo.split('/').map(encodeURIComponent).join('/')}`, token); // without signing in: what visitors can see
+      } catch (err) {
+        if (err.status === 404) throw new Error(`${repo} is not public on GitHub, so its code map can't be published.`);
+        throw err;
+      }
+      const project = await portfolio.readProjectPage(site, slug, token);
+      const commit = await headHash(root);
+      const { sources, skipped } = await codemap.readSources(root, commit, config);
+      if (token.isCancellationRequested) return null;
+      const { warnings, ...graph } = await codemap.buildGraph(sources, config, repo.split('/')[1]);
+      if (token.isCancellationRequested) return null;
+      const { version } = await filledVersion(root, commit, await listCommits(root));
+      const map = { schema: codemap.SCHEMA, repository: repo, version: version || (await branchTag(root)).replace(/^v/i, ''), commit, generated: new Date().toISOString().slice(0, 10), ...graph };
+      if (!(await isPushed(root, commit))) warnings.unshift('This commit is not on GitHub yet, so the "View on GitHub" links would not work. Push it before you publish.');
+      if (await codemap.hasUncommitted(root)) warnings.push('You have uncommitted changes. They are not on the map, which is made from the last commit.');
+      if (skipped.length) warnings.push(`Left out because they are very large: ${skipped.join(', ')}.`);
+      if (!(project.highlights || []).length) warnings.push(`${project.title} has no published highlights yet. The website shows its map once it has.`);
+      return { map, warnings, title: project.title };
+    });
+    if (!made) return;
+    log(`Code map: ${made.map.files.length} files and ${made.map.links.length} links for ${slug}.${made.warnings.length ? ` Notes: ${made.warnings.join(' ')}` : ''}`);
+    const name = `${slug}.json`;
+    const address = `${az.accountUrl.replace(/\/+$/, '')}/${codemap.CONTAINER}/${name}`;
+    await reviewCodeMap(made, address, () => publishCodeMap(az, name, address, made));
+  } catch (err) {
+    if (err.message === 'Cancelled.') return;
+    log(`Code map: ${err.message}`);
+    vscode.window.showErrorMessage(`DevAssist: ${err.message}`);
+  }
+}
+
+// Shows the preview until it is closed or `publish` succeeds.
+function reviewCodeMap({ map, warnings, title }, address, publish) {
+  const panel = vscode.window.createWebviewPanel('devAssist.codeMap', `Code map: ${title}`, vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] });
+  return new Promise((resolve) => {
+    let busy = false;
+    let closed = false;
+    panel.onDidDispose(() => { closed = true; resolve(); });
+    panel.webview.onDidReceiveMessage(async (msg) => {
+      if (msg === 'json') return openUntitled(JSON.stringify(map, null, 2) + '\n', 'json');
+      if (msg === 'cancel') return panel.dispose();
+      if (msg !== 'publish' || busy) return;
+      busy = true;
+      panel.webview.postMessage({ busy });
+      const sent = await publish();
+      busy = false;
+      if (closed) return;
+      if (sent) panel.dispose();
+      else panel.webview.postMessage({ busy });
+    });
+    panel.webview.html = previewHtml(map, { title, target: address, warnings });
+  });
+}
+
+// Resolves true when the map was sent. It then checks that visitors can read it: the website only sees "no map" otherwise.
+async function publishCodeMap(az, name, address, { map, title }) {
+  try {
+    await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'DevAssist: publishing the code map…' }, () => azure.uploadBlob({
+      target: azureTarget(az.accountUrl, az.tenantId), container: codemap.CONTAINER, name, content: JSON.stringify(map), overwrite: true, contentType: 'application/json'
+    }));
+  } catch (err) {
+    log(`Code map: upload failed: ${err.message}`);
+    vscode.window.showErrorMessage(err.code === 'ContainerNotFound'
+      ? `DevAssist: the storage account has no "${codemap.CONTAINER}" container. Create it in the Azure portal with the anonymous access level "Blob", then click Publish again.`
+      : `DevAssist: the code map was not published. ${err.message}`);
+    return false;
+  }
+  log(`Code map: published ${address}.`);
+  const status = await profile.get(address).then((r) => r.status, () => 0);
+  // Not awaited: a toast only resolves when it is dismissed
+  if (status === 200) vscode.window.showInformationMessage(`DevAssist: the code map of ${title} is published.`);
+  else vscode.window.showWarningMessage(`DevAssist: the code map was sent, but ${status ? `reading it without signing in answers HTTP ${status}` : 'it could not be checked'}. Set the anonymous access level of the "${codemap.CONTAINER}" container to "Blob" in the Azure portal, or the website can't show it.`);
+  return true;
+}
+
+// After a release: offers a new code map, unless that was turned off for this repository.
+async function remindCodeMap(context, repo, tag) {
+  const off = context.globalState.get(CODEMAP_OFF_KEY, []);
+  if (off.includes(repo.toLowerCase())) return;
+  const pick = await vscode.window.showInformationMessage(`DevAssist: ${tag} is out. Make a new code map for your portfolio website?`, 'Generate code map', "Don't ask for this repository");
+  if (pick === 'Generate code map') await vscode.commands.executeCommand('devAssist.codeMap');
+  else if (pick) await context.globalState.update(CODEMAP_OFF_KEY, [...new Set([...context.globalState.get(CODEMAP_OFF_KEY, []), repo.toLowerCase()])]);
+}
+
+async function oneCodeMapRun(task) {
+  if (codeMapRunning) return vscode.window.showWarningMessage('DevAssist: a code map is already being made or previewed. Close its preview first.');
+  codeMapRunning = true;
+  try {
+    return await task();
+  } finally {
+    codeMapRunning = false;
+  }
 }
 
 // Runs one portfolio job at a time.
@@ -2510,6 +2626,7 @@ class AutoRelease {
         if (pick && url) vscode.env.openExternal(vscode.Uri.parse(url));
       });
       remindPortfolio(this.context, repo, tag).catch((err) => log(`Portfolio reminder: ${err.message}`)); // not awaited either
+      remindCodeMap(this.context, repo, tag).catch((err) => log(`Code map reminder: ${err.message}`));
     } catch (err) {
       log(`Failed to create GitHub release ${tag}: ${err.message}`);
       vscode.window.showErrorMessage(`DevAssist: could not create GitHub release ${tag} — ${err.message}`);
@@ -3547,6 +3664,7 @@ function activate(context) {
       const presetText = fs.readFileSync(path.join(sidebar.presetsDir, preset.id), 'utf8');
       if (ai) await onePortfolioRun(async () => retakePictures(context, presetText, ai, await activeRepo(context)));
     }),
+    command('devAssist.codeMap', () => oneCodeMapRun(async () => codeMap(context, await activeRepo(context)))),
     command('devAssist.resendLogs', () => oneLogsJob('Resend logs', async () => resendLogs(context, await activeRepo(context)))),
     command('devAssist.commentFiles', async (options) => {
       await oneCommentRun(async () => commentFiles(context, await activeRepo(context), { redo: !!(options && options.redo) }));

@@ -66,10 +66,13 @@ const compareVersions = (a, b) => {
 const newest = (versions) => versions.slice().sort(compareVersions).pop() || '';
 const cleanVersion = (v) => String(v || '').trim().replace(/^v/i, '');
 
+// One project as its page on the website gets it
+const readProjectPage = (site, slug, token) => siteJson(site, `/api/projects/${slug}`, token);
+
 // { project, skills, versions: ['1.0.0', …] oldest first } for one project on the website.
 async function readProject(site, slug, token) {
   const [project, skills, log] = await Promise.all([
-    siteJson(site, `/api/projects/${slug}`, token),
+    readProjectPage(site, slug, token),
     siteJson(site, '/api/technologies', token),
     siteJson(site, `/api/changelog/${slug}`, token)
   ]);
@@ -317,6 +320,6 @@ const draftBlobName = (repo, now, prefix = '') => `${repo.toLowerCase()}/${prefi
 const buildPicturesDraft = (repo, entries) => ({ schema: 1, repository: repo, mode: 'pictures', highlights: entries });
 
 module.exports = {
-  DEFAULT_SITE, DRAFT_CONTAINER, pool, siteOrigin, listProjects, readProject, readChangelogs, readReleases, compareVersions, newest,
+  DEFAULT_SITE, DRAFT_CONTAINER, pool, siteOrigin, listProjects, readProjectPage, readProject, readChangelogs, readReleases, compareVersions, newest,
   splitPreset, pickPrompt, writePrompt, retryPrompt, trimDiff, isNear, namesOther, matchCommits, parseReply, readPicks, readTexts, buildDraft, buildPicturesDraft, draftBlobName
 };
