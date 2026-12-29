@@ -16,6 +16,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - **Autotag**: when enabled, a commit you push is tagged `vX.Y.Z` and the tag is pushed.
 - **Auto releaselog**: when enabled, a newly created tag gets a published GitHub release built from your release notes.
 - **Clean new files**: when enabled, a pre-commit hook removes hidden characters and image metadata from files that are new to the repository.
+- **Comment files**: let Claude Sonnet comment your code files with the whole project as context. DevAssist tracks which files are done.
 - **Azure upload**: when enabled, generated changelogs or release notes are sent to an Azure Blob Storage container.
 - **Task Board link**: DevAssist starts with every VS Code window to link with Task Board.
 
@@ -26,7 +27,8 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - For AI presets, Claude Code signed in to your account, or an API key for another provider. All presets default to Claude Code.
 - Node.js and npm, to package the extension.
 - For the profile presets, a public GitHub profile with at least one public repository. No GitHub sign-in is needed.
-- To clean new files and generated pictures, Python 3.10 or later. No Python packages are needed.
+- To clean new files and generated pictures, and to check new files for comments before a commit, Python 3.10 or later. No Python packages are needed.
+- For commenting files with the default model, [Claude Code](https://claude.com/claude-code) signed in to your Claude account.
 - For portfolio highlights, a website that offers `/api/projects`, `/api/technologies` and `/api/changelog`, as [Portfolio-Website](https://github.com/GLUR-DEV/Portfolio-Website) does, and the Azure upload requirements below. Pictures also need Chrome or Edge, and screenshots need a set-up file in the project.
 - For releases, a GitHub `origin` remote and a GitHub account that can write to it.
 - For Azure upload, a Microsoft account with access to a storage account and the Storage Blob Data Contributor role on it.
@@ -258,6 +260,26 @@ Click **Inspect new files** in the sidebar, or run **DevAssist: Inspect New File
 
 An existing shell hook is kept and runs after the cleaning. DevAssist asks before changing a hook outside `.git`, such as Husky's. Turning the setting off leaves the added lines in such a shared hook, where they do nothing.
 
+### Comment files
+
+1. In the sidebar, choose **Uncommented files** or **Redo all files** and click **Comment files…**, or run **DevAssist: Comment Files**.
+2. Tick the files. Uncommented ones are ticked already, or all of them for a redo. The icons on a row open the file or mark it as done, for files you commented well yourself.
+3. Check the number of requests and click **Comment**.
+4. Use **Review changes**, **Undo**, **Stage comments** and **Retry failed** in the message at the end. Nothing is committed for you.
+
+Every request holds the whole project and asks for comments on up to eight files, so a run on a large project uses a lot of your Claude usage. When the project is larger than **Largest request** in Settings, files linked to the ones being commented go first and the rest are only listed by name.
+
+- **What is added**: a comment about the file, on functions and classes that need one, and on logic that is hard to follow. They name other files where there is a link. DevAssist can check that the code is unchanged, but not that a comment is true, so review them.
+- **Your code**: the model only returns comments and the lines they belong to. DevAssist adds them and then checks that every other line is the same and means the same. Comments that would end up inside a string are dropped. JavaScript and TypeScript are checked with VS Code's TypeScript, Python files with Python.
+- **Your comments** are never changed. A redo replaces only comments that DevAssist added and nobody edited.
+- **Files**: JavaScript, TypeScript, JSX, C#, Java, Go, Rust, C, C++, Python, shell, PowerShell, CSS, SCSS, Less, HTML, XML and .NET project files, YAML, TOML, JSONC, INI, `.properties`, Dockerfiles and ignore files. JSON, Markdown and text files are left out, and so are generated and minified files, `vendor`, `dist`, `output` and similar folders, and files over 512 KB.
+- **Secrets**: `.env` files, keys and files such as `secrets.json` are never sent. Other files are sent as they are.
+- **Exclusions**: list files in `.devassistcommentignore` at the top of the repository, using `.gitignore` patterns.
+- **Tracking**: `.devassist-comments.json` at the top of the repository lists the files that are done. Commit it with your code. A commented file that you change later stays done and is listed under **Changed since commented**.
+- Comments in HTML, CSS and browser scripts can be read by visitors of a website, unless your build removes them.
+
+With **Check new files before commit** on, a commit that has new files without comments stops, in VS Code and in a terminal. Click **Comment new files** or **Mark as done** in VS Code, then stage and commit again. It only covers files that can be commented and are not in the last commit. `git commit --no-verify` skips it. It shares its hook with **Clean new files**, which runs first, but either works without the other.
+
 ### Upload logs to Azure
 
 1. In Settings, open **Azure upload** and set **Send generated logs to Azure**.
@@ -303,7 +325,7 @@ Items are stored as files in the extension's VS Code global storage folder.
 
 Change these in the DevAssist Settings form unless noted. API keys are kept in VS Code secrets.
 
-The form has four dropdowns, with README location, GitHub username and Portfolio website below them. Each dropdown shows its current values, or a ⚠ warning when something needs attention, such as a missing API key. DevAssist remembers which dropdowns you leave open, for all projects.
+The form has five dropdowns, with README location, GitHub username and Portfolio website below them. Each dropdown shows its current values, or a ⚠ warning when something needs attention, such as a missing API key. DevAssist remembers which dropdowns you leave open, for all projects.
 
 | Where | Setting | What it does | Default |
 |---|---|---|---|
@@ -315,6 +337,9 @@ The form has four dropdowns, with README location, GitHub username and Portfolio
 | Publishing | Autotag | Tags the commits you push and pushes the tags | Off |
 | Publishing | Auto releaselog | Publishes a GitHub release. Requires Autotag | Off |
 | Publishing | Release title | Version number or commit message | Version number |
+| Comments | Provider and model | Writes the comments | Claude Code, `sonnet` |
+| Comments | Largest request | Most that is sent at once, in MB. Lower it for models that accept less | 2 |
+| Comments | Check new files before commit | Stops commits with new files that have no comments, saved per repository | Off |
 | Clean new files | Clean new files before commit | Cleans hidden characters, image metadata or both, saved per repository | Off |
 | Azure upload | Send generated logs to Azure | Don't send, Changelogs, Release logs or Both | Don't send |
 | Azure upload | Storage account | Azure storage account to upload to, chosen after Microsoft sign-in | Empty |
@@ -363,6 +388,8 @@ Default models:
 - `fonts/`: the fonts of the diagrams, [Bricolage Grotesque](https://github.com/ateliertriay/bricolage) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), under the SIL Open Font License.
 - `browser.js`: drives Chrome or Edge.
 - `azure.js`: Azure storage account lookup, containers and Blob Storage uploads.
+- `comments.js`: finds files to comment, places and checks the comments, and tracks which files are done.
+- `comments/`: the prompt for commenting, and the Python check that runs before a commit.
 - `cleaner.js`: pre-commit hook setup and the link to the Python cleaner.
 - `cleaner/`: the Python cleaner and its hook. `cleaner/vendor/` holds unmodified files from [watermarks-remover](https://github.com/guillaumemeyer/watermarks-remover), under the MIT license.
 - `taskboard.js`: link with Task Board.

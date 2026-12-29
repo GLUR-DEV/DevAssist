@@ -3,11 +3,13 @@ const fs = require('fs');
 const path = require('path');
 const { git } = require('./git');
 
-// Cleaning of files that are new to a repository: installs the pre-commit hook and runs the Python cleaner.
+// Checks on files that are new to a repository: installs the pre-commit hook and runs the Python cleaner.
 // Everything the hook needs is copied to <repo>/.git/devassist, so it keeps working after DevAssist is updated
-// or removed. config.json in that folder is the setting itself: the hook is on when the file exists.
+// or removed. Two files in that folder are the settings themselves, and either works without the other:
+// config.json = cleaning is on, comments.json = new files are checked for comments (see comments.js).
 const SOURCE = path.join(__dirname, 'cleaner');
 const VENDOR = ['common.py', 'text_unicode.py', 'image_meta.py', 'container_meta.py', 'LICENSE', 'README.md'];
+const CHECK_SCRIPT = path.join(__dirname, 'comments', 'check.py');
 const BLOCK_START = '# >>> DevAssist: clean new files >>>';
 const BLOCK_END = '# <<< DevAssist: clean new files <<<';
 const BLOCK = [
@@ -86,52 +88,79 @@ function removeBlock(hook) {
   return hook.replace(BLOCK_RE, '');
 }
 
-// { on, text, images, installed, home, hook, shared }
+// { on, text, images, version, check, checkVersion, installed, home, hook, shared }
 async function status(root) {
   const where = await locate(root);
   const config = readConfig(where.home);
+  const check = readOr(path.join(where.home, 'comments.json'), '');
+  let checkVersion = '';
+  try { checkVersion = JSON.parse(check).version || ''; } catch { /* off, or written again when it is refreshed */ }
   return {
     ...where,
     on: !!config,
     text: config ? config.text : true,
     images: config ? config.images : true,
     version: config ? config.version : '',
+    check: !!check,
+    checkVersion,
     installed: readOr(where.hook, '').includes(BLOCK_START)
   };
 }
 
+// Written with LF endings: sh cannot run a script that was checked out with CRLF.
+const copy = (from, to) => fs.writeFileSync(to, fs.readFileSync(from, 'utf8').replace(/\r\n/g, '\n'));
+
 function copyCleaner(home) {
   const target = path.join(home, 'cleaner');
   fs.mkdirSync(path.join(target, 'vendor'), { recursive: true });
-  // Written with LF endings: sh cannot run a script that was checked out with CRLF.
-  const copy = (from, to) => fs.writeFileSync(to, fs.readFileSync(from, 'utf8').replace(/\r\n/g, '\n'));
   for (const f of VENDOR) copy(path.join(SOURCE, 'vendor', f), path.join(target, 'vendor', f));
   copy(path.join(SOURCE, 'devassist_clean.py'), path.join(target, 'devassist_clean.py'));
-  copy(path.join(SOURCE, 'hook.sh'), path.join(home, 'hook.sh'));
 }
 
-// Turns cleaning on (or updates it). `confirmShared(file)` is asked before a hook outside .git is changed.
-// Returns false when that was declined.
-async function enable(root, { text, images }, version, confirmShared) {
+// Adds or updates the hook. `copyFiles(home)` writes what the feature being turned on needs, before the hook can run it.
+// `confirmShared(file)` is asked before a hook outside .git is changed. Returns false when that was declined.
+async function install(root, copyFiles, confirmShared) {
   const s = await status(root);
+  const next = s.installed ? '' : addBlock(readOr(s.hook, ''));
+  if (next === null) throw new Error(`the existing hook ${s.hook} is not a shell script. Run "sh .git/devassist/hook.sh" from it yourself, or remove it.`);
+  if (!s.installed && s.shared && !(await confirmShared(s.hook))) return false;
+  fs.mkdirSync(s.home, { recursive: true });
+  copyFiles(s.home);
+  copy(path.join(SOURCE, 'hook.sh'), path.join(s.home, 'hook.sh'));
   if (!s.installed) {
-    const next = addBlock(readOr(s.hook, ''));
-    if (next === null) throw new Error(`the existing hook ${s.hook} is not a shell script. Run "sh .git/devassist/hook.sh" from it yourself, or remove it.`);
-    if (s.shared && !(await confirmShared(s.hook))) return false;
-    copyCleaner(s.home);
     fs.mkdirSync(path.dirname(s.hook), { recursive: true });
     fs.writeFileSync(s.hook, next, { mode: 0o755 });
-  } else {
-    copyCleaner(s.home);
   }
-  fs.writeFileSync(path.join(s.home, 'config.json'), JSON.stringify({ text, images, version }, null, 2));
   return true;
 }
 
-// Removes DevAssist's block and files. The rest of the hook stays; a hook that held nothing else is deleted.
-// A hook shared through the project keeps its block, which does nothing without the files in .git.
-async function disable(root) {
+// Turns cleaning on (or updates it).
+function enable(root, { text, images }, version, confirmShared) {
+  return install(root, (home) => {
+    copyCleaner(home);
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ text, images, version }, null, 2));
+  }, confirmShared);
+}
+
+// Turns the check for comments on (or updates it). `rules` = comments.hookRules().
+function enableCheck(root, rules, version, confirmShared) {
+  return install(root, (home) => {
+    fs.mkdirSync(path.join(home, 'comments'), { recursive: true });
+    copy(CHECK_SCRIPT, path.join(home, 'comments', 'check.py'));
+    fs.writeFileSync(path.join(home, 'comments.json'), JSON.stringify({ version, rules }, null, 2));
+  }, confirmShared);
+}
+
+const disable = (root) => remove(root, ['config.json', 'cleaner', 'last-run.json']);
+const disableCheck = (root) => remove(root, ['comments.json', 'comments', 'last-check.json']);
+
+// Removes one feature's files and, when the other one is off too, DevAssist's block and folder. The rest of the hook
+// stays; a hook that held nothing else is deleted. A hook shared through the project keeps its block, which does
+// nothing without the files in .git.
+async function remove(root, files) {
+  for (const f of files) fs.rmSync(path.join((await locate(root)).home, f), { recursive: true, force: true });
   const s = await status(root);
+  if (s.on || s.check) return s;
   if (s.installed && !s.shared) {
     const rest = removeBlock(readOr(s.hook, ''));
     if (rest.replace(/^#!.*/, '').trim()) fs.writeFileSync(s.hook, rest);
@@ -169,4 +198,4 @@ async function runScript(command, options) {
   return result;
 }
 
-module.exports = { findPython, status, enable, disable, runCleaner, cleanPictures, addBlock, removeBlock };
+module.exports = { findPython, status, enable, disable, enableCheck, disableCheck, runCleaner, cleanPictures, addBlock, removeBlock };

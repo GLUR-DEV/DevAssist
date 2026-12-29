@@ -233,6 +233,25 @@ function getHtml(cspSource) {
           </label>
         </div>
       </details>
+      <details id="commentsGroup" class="group">
+        <summary><span class="group-name">Comments</span><span id="commentsSummary" class="group-value"></span></summary>
+        <div class="settings group-body">
+          <label>Provider
+            <select id="commentsProvider"></select>
+          </label>
+          <label>Model
+            <input id="commentsModel" type="text" spellcheck="false" autocomplete="off" />
+          </label>
+          <label>Largest request (MB)
+            <input id="commentsLimit" type="number" min="0.1" max="20" step="0.1" />
+            <span class="hint">Comment files sends the whole project with every request. Files that don't fit are only listed by name. 2 MB is right for sonnet through Claude Code. Many other models accept much less.</span>
+          </label>
+          <label class="check"><input id="commentsCheck" type="checkbox" /> Check new files before commit
+            <span class="hint">Stops a commit when a new file has no comments from DevAssist and is not marked as done. Adds a pre-commit hook to this repository. Needs Python 3.10 or later.</span>
+          </label>
+          <span id="commentsRepo" class="hint"></span>
+        </div>
+      </details>
       <details id="cleanGroup" class="group">
         <summary><span class="group-name">Clean new files</span><span id="cleanSummary" class="group-value"></span></summary>
         <div class="settings group-body">
@@ -366,6 +385,15 @@ function getHtml(cspSource) {
     <span class="hint">Regenerates output/vX.Y.Z/ for every version in this repository's history. You confirm before anything is sent.</span>
     <button id="resendLogs" class="secondary" type="button">Resend logs…</button>
     <span class="hint">Sends saved release logs to GitHub releases and changelogs to Azure again. You choose which ones and confirm first.</span>
+    <label for="commentKind">Comment files</label>
+    <div class="row">
+      <select id="commentKind">
+        <option value="new">Uncommented files</option>
+        <option value="all">Redo all files</option>
+      </select>
+      <button id="commentFiles" class="secondary fit" type="button">Comment files…</button>
+    </div>
+    <span class="hint">Adds comments that explain each file and how it works with the rest of the project. You choose the files and confirm first. <span id="commentCount"></span></span>
     <button id="inspectNew" class="secondary" type="button">Inspect new files</button>
     <span class="hint">Lists hidden characters and image metadata in files that are not in the last commit. You confirm before anything is cleaned.</span>
   </div>
@@ -565,6 +593,7 @@ function getHtml(cspSource) {
     $('repoRow').hidden = (git.repos || []).length < 2;
     $('generateAll').disabled = !git.inRepo;
     $('resendLogs').disabled = !git.inRepo;
+    $('commentFiles').disabled = !git.inRepo;
   }
   $('repo').addEventListener('change', function () {
     $('commit').value = 'uncommitted';
@@ -757,7 +786,7 @@ function getHtml(cspSource) {
     $('main').hidden = show;
   }
   // Settings groups. The person's own clicks are remembered; a group opened by an error or a notification is not.
-  var GROUPS = ['ai', 'publishing', 'clean', 'azure'];
+  var GROUPS = ['ai', 'publishing', 'comments', 'clean', 'azure'];
   GROUPS.concat('prompt').forEach(function (id) {
     $(id + 'Group').querySelector('summary').addEventListener('click', function () {
       vscode.postMessage({ type: 'settingsGroup', id: id, open: !$(id + 'Group').open });
@@ -788,15 +817,21 @@ function getHtml(cspSource) {
   }
   function cleanWarning() {
     if (clean.failed) return 'Check failed';
-    if (!cleanRoot || !$('cleanOn').checked || !clean.checked) return '';
+    return cleanRoot && $('cleanOn').checked ? hookWarning() : '';
+  }
+  // Cleaning and the check for comments share one hook.
+  function hookWarning() {
+    if (!clean.checked) return '';
     if (!clean.python) return 'Python missing';
-    return clean.on && !clean.installed ? 'Hook missing' : '';
+    return (clean.on || comments.check) && !clean.installed ? 'Hook missing' : '';
   }
   function syncSummaries() {
     var info = providerInfo(st.current);
     var model = $('model').value.trim() || info.defaultModel;
     setSummary('ai', String(info.label || info.id).replace(/ [(].*[)]$/, '') + (model ? ' · ' + model : ''), aiWarning(model));
     setSummary('publishing', !$('autoTag').checked ? 'Off' : $('autoRelease').checked ? 'Autotag + release' : 'Autotag');
+    var commentModel = $('commentsModel').value.trim() || $('commentsModel').placeholder;
+    setSummary('comments', commentModel + ($('commentsCheck').checked ? ', check on' : ''), $('commentsCheck').checked ? hookWarning() : '');
     var what = [$('cleanText').checked && 'Text', $('cleanImages').checked && 'images'].filter(Boolean).join(' + ');
     what = what ? what.charAt(0).toUpperCase() + what.slice(1) : 'Nothing chosen';
     setSummary('clean', !cleanRoot ? 'No repository' : $('cleanOn').checked ? what : 'Off', cleanWarning());
@@ -944,6 +979,20 @@ function getHtml(cspSource) {
 
   var clean = {}; // what is known about cleaning in this repository; checked, python and installed arrive later
   var cleanRoot = '';
+  var comments = {}; // as saved
+  function syncComments() {
+    var claude = $('commentsProvider').value === 'claude-code';
+    $('commentsModel').placeholder = claude ? 'sonnet' : providerInfo($('commentsProvider').value).defaultModel || 'Model name';
+  }
+  function commentsProblem() {
+    var limit = Number($('commentsLimit').value);
+    return limit >= 0.1 && limit <= 20 ? null : { text: 'Enter a largest request between 0.1 and 20 MB.', field: $('commentsLimit') };
+  }
+  $('commentsProvider').addEventListener('change', function () { $('commentsModel').value = ''; syncComments(); });
+  $('commentFiles').addEventListener('click', function () {
+    vscode.postMessage({ type: 'commentFiles', redo: $('commentKind').value === 'all' });
+    $('commentKind').value = 'new'; // a redo is never repeated by accident
+  });
   function syncClean() {
     $('cleanOn').disabled = !cleanRoot;
     $('cleanOn').parentNode.classList.toggle('disabled', !cleanRoot);
@@ -961,7 +1010,7 @@ function getHtml(cspSource) {
   $('autoRelease').addEventListener('change', syncReleaseTitle);
 
   $('saveSettings').addEventListener('click', function () {
-    var problem = cleanProblem() || azureProblem();
+    var problem = commentsProblem() || cleanProblem() || azureProblem();
     showProblem(problem);
     if (problem) return;
     stashFields();
@@ -984,6 +1033,12 @@ function getHtml(cspSource) {
         tenantId: az.tenant,
         container: az.container,
         overwrite: $('azureOverwrite').checked
+      },
+      comments: {
+        provider: $('commentsProvider').value,
+        model: $('commentsModel').value,
+        limitMb: $('commentsLimit').value,
+        check: $('commentsCheck').checked
       },
       clean: { root: cleanRoot, on: $('cleanOn').checked, text: $('cleanText').checked, images: $('cleanImages').checked }
     });
@@ -1042,6 +1097,22 @@ function getHtml(cspSource) {
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
       $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';
+      comments = msg.comments || {};
+      $('commentsProvider').textContent = '';
+      st.providers.forEach(function (p) {
+        var o = document.createElement('option');
+        o.value = p.id;
+        o.textContent = p.label;
+        $('commentsProvider').appendChild(o);
+      });
+      $('commentsProvider').value = comments.provider || 'claude-code';
+      $('commentsModel').value = comments.model || '';
+      $('commentsLimit').value = comments.limitMb || 2;
+      $('commentsCheck').checked = !!comments.check;
+      $('commentsCheck').disabled = !comments.root;
+      $('commentsCheck').parentNode.classList.toggle('disabled', !comments.root);
+      $('commentsRepo').textContent = comments.root ? 'Repository: ' + comments.name + '. The other settings here apply to every project.' : 'The check needs a git repository.';
+      syncComments();
       clean = msg.clean || {};
       cleanRoot = clean.root || '';
       $('cleanOn').checked = !!clean.on;
@@ -1113,6 +1184,7 @@ function getHtml(cspSource) {
         syncSummaries();
       }
     }
+    if (msg.type === 'commentCount') $('commentCount').textContent = msg.text;
     if (msg.type === 'readmePicked') { $('readmePath').value = msg.value || ''; }
     if (msg.type === 'settingsSaved') {
       showSettings(false);

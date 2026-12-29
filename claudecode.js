@@ -95,7 +95,7 @@ async function authStatus(exe) {
 
 // Sends one prompt and returns the reply text. The prompt goes over stdin because it can be megabytes.
 // `images` are WebP pictures as base64, shown after the prompt. Temperature can't be set through Claude Code.
-async function generate({ claudePath, model, prompt, token, images = [] }) {
+async function generate({ claudePath, model, prompt, token, images = [], timeout = RUN_TIMEOUT }) {
   if (!claudePath) throw new Error('Claude Code was not found. Set its path in DevAssist Settings.');
   const args = [
     '-p',
@@ -109,7 +109,7 @@ async function generate({ claudePath, model, prompt, token, images = [] }) {
   ];
   const content = [{ type: 'text', text: prompt }, ...images.map((data) => ({ type: 'image', source: { type: 'base64', media_type: 'image/webp', data } }))];
   const input = images.length ? JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n' : prompt;
-  const r = await run(claudePath, args, { input, token, timeout: RUN_TIMEOUT });
+  const r = await run(claudePath, args, { input, token, timeout });
   let json;
   try {
     const parsed = JSON.parse(images.length ? `[${r.stdout.trim().split('\n').join(',')}]` : r.stdout); // one message per line with images

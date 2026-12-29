@@ -18,6 +18,7 @@ const screenshots = require('./screenshots');
 const { findBrowser } = require('./browser');
 const { TaskBoardLink } = require('./taskboard');
 const cleaner = require('./cleaner');
+const comments = require('./comments');
 
 /* ------------------------------- Logging ------------------------------- */
 // "DevAssist" output channel (View > Output). Records why the automation ran or was skipped.
@@ -192,7 +193,7 @@ const AUTORELEASE_KEY = 'devAssist.autoRelease';
 const RELEASE_TITLE_KEY = 'devAssist.releaseTitle'; // 'version' | 'commit'
 const RELEASE_TITLES = ['version', 'commit'];
 const SETTINGS_OPEN_KEY = 'devAssist.settingsOpen'; // { [group]: boolean }, the dropdowns left open in Settings and the sidebar
-const SETTINGS_GROUPS = ['ai', 'publishing', 'clean', 'azure'];
+const SETTINGS_GROUPS = ['ai', 'publishing', 'comments', 'clean', 'azure'];
 const SETTINGS_TARGETS = [...SETTINGS_GROUPS, 'githubUser', 'portfolioSite']; // where "Open Settings" buttons can lead
 const PROMPT_GROUP = 'prompt'; // the sidebar's New prompt dropdown
 const apiKeySecret = (providerId) => `devAssist.apiKey.${providerId}`;
@@ -1995,17 +1996,18 @@ function pickLogs(root, logs) {
   });
 }
 
-// The files are sent as they are on disk, so unsaved edits must be saved first. False = don't send.
-async function logsSaved(logs) {
-  const same = (a, b) => path.relative(a, b) === ''; // ignores case on Windows
-  const unsaved = vscode.workspace.textDocuments.filter((d) => d.isDirty && d.uri.scheme === 'file' && logs.some((l) => same(l.path, d.uri.fsPath)));
+const samePath = (a, b) => path.relative(a, b) === ''; // ignores case on Windows
+
+// Files are read from disk, so unsaved edits must be saved first. `what`: 'resending' or 'commenting'. False = stop.
+async function filesSaved(paths, what) {
+  const unsaved = vscode.workspace.textDocuments.filter((d) => d.isDirty && d.uri.scheme === 'file' && paths.some((p) => samePath(p, d.uri.fsPath)));
   if (!unsaved.length) return true;
   const names = unsaved.map((d) => path.basename(d.uri.fsPath)).join(', ');
-  const pick = await vscode.window.showWarningMessage('DevAssist: save your changes before resending?', { modal: true, detail: `Unsaved: ${names}` }, 'Save and continue');
+  const pick = await vscode.window.showWarningMessage(`DevAssist: save your changes before ${what}?`, { modal: true, detail: `Unsaved: ${names}` }, 'Save and continue');
   if (!pick) return false;
   for (const d of unsaved) {
     if (await d.save()) continue;
-    vscode.window.showErrorMessage(`DevAssist: ${path.basename(d.uri.fsPath)} could not be saved, so nothing was sent.`);
+    vscode.window.showErrorMessage(`DevAssist: ${path.basename(d.uri.fsPath)} could not be saved, so ${what} was cancelled.`);
     return false;
   }
   return true;
@@ -2031,7 +2033,7 @@ async function resendLogs(context, root) {
   const saved = savedLogs(root);
   if (!saved.length) return vscode.window.showInformationMessage(`DevAssist: ${path.basename(root)} has no saved logs in output/. Run Change&ReleaseLog first.`);
   let logs = await pickLogs(root, saved);
-  if (!logs.length || !(await logsSaved(logs))) return;
+  if (!logs.length || !(await filesSaved(logs.map((l) => l.path), 'resending'))) return;
 
   // Something is missing for one destination: offers the other one, if it has logs too. False = stop.
   const without = async (to, reason, fix) => {
@@ -2223,7 +2225,7 @@ async function showResendResult(context, where, text, { failed, warn, released }
   for (;;) {
     const pick = await show(text, ...buttons);
     if (pick === 'Retry failed') {
-      await oneLogsJob('Resend logs', async () => { if (await logsSaved(failed)) await sendLogs(context, where, failed); });
+      await oneLogsJob('Resend logs', async () => { if (await filesSaved(failed.map((l) => l.path), 'resending')) await sendLogs(context, where, failed); });
       return;
     }
     if (pick === 'Open releases') vscode.env.openExternal(vscode.Uri.parse(`https://github.com/${where.repo}/releases`));
@@ -2515,6 +2517,315 @@ class AutoRelease {
   }
 }
 
+/* ---------------------------- Comment files ---------------------------- */
+// Lets the model comment files with the whole project as context. comments.js places the comments and checks that the
+// code stays the same; this part is the picking, running and reviewing.
+const COMMENTS_KEY = 'devAssist.comments'; // { provider, model, limitMb }, model '' = the provider's default ('sonnet' for Claude Code)
+const COMMENTS_LIMIT_MB = 2; // fits Sonnet's 1M tokens with room to spare
+const COMMENTS_TIMEOUT = 30 * 60 * 1000;
+const COMMENTS_MAX_FAILURES = 3; // requests in a row
+const BEFORE_SCHEME = 'devassist-before'; // the files as they were before a run, for the diff view
+
+function getCommentSettings(context) {
+  const saved = context.globalState.get(COMMENTS_KEY, {}) || {};
+  const provider = PROVIDERS.some((p) => p.id === saved.provider) ? saved.provider : 'claude-code';
+  const limit = Number(saved.limitMb);
+  return { provider, model: String(saved.model || ''), limitMb: limit >= 0.1 && limit <= 20 ? limit : COMMENTS_LIMIT_MB };
+}
+
+let commentsRunning = false;
+async function oneCommentRun(task) {
+  if (commentsRunning) return vscode.window.showWarningMessage('DevAssist: files are already being commented.');
+  commentsRunning = true;
+  try {
+    return await task();
+  } catch (err) {
+    log(`Comment files: ${err.message}`);
+    vscode.window.showErrorMessage(`DevAssist: files could not be commented. ${err.message}`);
+  } finally {
+    commentsRunning = false;
+  }
+}
+
+const COMMENT_GROUPS = [['none', 'Not commented'], ['changed', 'Changed since commented'], ['done', 'Commented']];
+
+// Resolves the paths of the ticked files, or [] when closed.
+function pickCommentFiles(root, files, redo) {
+  const open = { iconPath: new vscode.ThemeIcon('go-to-file'), tooltip: 'Open this file' };
+  const mark = { iconPath: new vscode.ThemeIcon('check'), tooltip: 'Mark as done: this file is already commented well' };
+  const build = () => COMMENT_GROUPS.flatMap(([status, label]) => {
+    const group = files.filter((f) => f.status === status);
+    return group.length ? [{ label, kind: vscode.QuickPickItemKind.Separator }, ...group.map((f) => ({
+      label: f.path, description: `${Math.max(1, Math.round(f.size / 1024))} KB${f.entry && f.entry.by === 'you' ? ', marked by you' : ''}`,
+      buttons: status === 'done' ? [open] : [mark, open], file: f
+    }))] : [];
+  });
+  return new Promise((resolve) => {
+    const qp = vscode.window.createQuickPick();
+    const show = (ticked) => {
+      qp.items = build();
+      qp.selectedItems = qp.items.filter((i) => i.file && ticked(i.file));
+    };
+    qp.title = `DevAssist: comment files of ${path.basename(root)}`;
+    qp.placeholder = redo ? 'Comments that DevAssist added earlier are replaced' : 'Tick the files to comment, or type to filter';
+    qp.canSelectMany = true;
+    qp.ignoreFocusOut = true; // stays open while a file is read
+    show((f) => redo || f.status === 'none');
+    qp.onDidTriggerItemButton(async ({ item, button }) => {
+      try {
+        if (button === open) return await vscode.window.showTextDocument(vscode.Uri.file(path.join(root, item.file.path)), { preview: true, preserveFocus: true });
+        const ticked = new Set(qp.selectedItems.map((i) => i.label));
+        comments.markDone(root, [item.file.path]);
+        item.file.status = 'done';
+        show((f) => ticked.has(f.path) && f !== item.file);
+      } catch (err) {
+        vscode.window.showErrorMessage(`DevAssist: ${item.file.path}: ${err.message}`);
+      }
+    });
+    qp.onDidAccept(() => {
+      resolve(qp.selectedItems.map((i) => i.file.path));
+      qp.hide();
+    });
+    qp.onDidHide(() => {
+      resolve([]); // does nothing after an accept
+      qp.dispose();
+    });
+    qp.show();
+  });
+}
+
+// `redo`: tick every file. `only`: these paths, without the list (new files that stopped a commit).
+async function commentFiles(context, root, { redo = false, only } = {}) {
+  if (!root) return vscode.window.showWarningMessage('DevAssist: no git repository was found in this workspace.');
+  const files = await comments.inventory(root);
+  if (!files.length) return vscode.window.showInformationMessage(`DevAssist: ${path.basename(root)} has no files that can be commented.`);
+  const picked = only ? files.filter((f) => only.includes(f.path)).map((f) => f.path) : await pickCommentFiles(root, files, redo);
+  if (!picked.length) return only && vscode.window.showInformationMessage('DevAssist: these files no longer need comments.');
+  if (!(await filesSaved(picked.map((p) => path.join(root, p)), 'commenting'))) return;
+
+  const { provider, model, limitMb } = getCommentSettings(context);
+  const ai = await readyAi(context, { id: '', config: { provider, model: model || (provider === 'claude-code' ? 'sonnet' : '') } });
+  if (!ai) return;
+  const run = { root, ai, limit: limitMb * 1024 * 1024, instructions: fs.readFileSync(path.join(context.extensionPath, 'comments', 'prompt.txt'), 'utf8') };
+  const project = await comments.loadProject(root);
+  const groups = comments.planGroups(files.filter((f) => picked.includes(f.path)), run.limit);
+  let biggest = 0;
+  let omitted = 0;
+  for (const group of groups) {
+    try {
+      const request = comments.buildPrompt(run.instructions, project, new Map(group.map((p) => [p, project.get(p) || ''])), run.limit);
+      biggest = Math.max(biggest, Buffer.byteLength(request.prompt));
+      omitted = Math.max(omitted, request.omitted);
+    } catch { /* reported for the file itself during the run */ }
+  }
+  const again = files.filter((f) => picked.includes(f.path) && f.entry && (f.entry.comments || []).length).length;
+  const detail = [
+    `Repository: ${root}`,
+    `Sends ${groups.length} request(s) to ${ai.model} (${ai.providerLabel}), each with the project's files (up to ${(biggest / 1024 / 1024).toFixed(1)} MB).`,
+    ...(omitted ? [`Up to ${omitted} file(s) don't fit in a request and are only listed by name. Files linked to the ones being commented go first.`] : []),
+    ...(again ? [`In ${again} file(s), the comments DevAssist added earlier are replaced. Ones you wrote or edited stay.`] : []),
+    'Only comments are added. You can review and undo them afterwards.'
+  ];
+  const go = await vscode.window.showWarningMessage(`DevAssist: comment ${picked.length} file(s) of ${path.basename(root)}?`, { modal: true, detail: detail.join('\n\n') }, 'Comment');
+  if (go === 'Comment') await runComments(run, picked);
+}
+
+// Comments the files, group by group, and shows one summary. Files are written only after the checks in comments.js.
+async function runComments(run, paths) {
+  const { root, ai, limit, instructions } = run;
+  const files = (await comments.inventory(root)).filter((f) => paths.includes(f.path));
+  const project = await comments.loadProject(root);
+  const python = files.some((f) => /\.pyw?$/i.test(f.path)) ? await cleaner.findPython() : null;
+  const unstaged = new Set((await git(root, ['diff', '--name-only', '-z'])).split('\0'));
+  const done = []; // { path, before, after, entry (the old one), from, added, unstaged }
+  const failed = new Map(); // path -> reason
+  let dropped = 0;
+  let cancelled = false;
+  let stopped = false;
+  const names = (list) => list.slice(0, 2).join(', ') + (list.length > 2 ? ` and ${list.length - 2} more` : '');
+
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'DevAssist: commenting files', cancellable: true },
+    async (progress, token) => {
+      // One request. Returns the files that did not work out as { path: reason }.
+      const attempt = async (group) => {
+        const wrong = {};
+        const before = new Map();
+        const targets = new Map();
+        for (const f of group) {
+          const text = comments.decode(fs.readFileSync(path.join(root, f.path)));
+          if (text === null) { wrong[f.path] = 'it is no longer UTF-8 text'; continue; }
+          before.set(f.path, text);
+          targets.set(f.path, comments.removeOwn(text, f.path, f.entry && f.entry.comments));
+        }
+        if (!targets.size) return wrong;
+        const { prompt } = comments.buildPrompt(instructions, project, targets, limit);
+        const reply = comments.parseReply(await generate({ ...ai, prompt, token, timeout: COMMENTS_TIMEOUT }), [...targets.keys()]);
+        const entries = {};
+        for (const f of group.filter((x) => targets.has(x.path))) {
+          const file = path.join(root, f.path);
+          try {
+            if (!reply.has(f.path)) throw new Error('the reply for this file was missing or cut off');
+            const result = comments.addComments(targets.get(f.path), f.path, reply.get(f.path));
+            if (python && /\.pyw?$/i.test(f.path) && !(await comments.samePython(python, before.get(f.path), result.text))) throw new Error('Python reads the commented file differently');
+            const open = vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.scheme === 'file' && samePath(d.uri.fsPath, file));
+            if (open || fs.readFileSync(file, 'utf8') !== before.get(f.path)) throw new Error('it was edited during the run');
+            if (result.text !== before.get(f.path)) fs.writeFileSync(file, result.text, 'utf8');
+            project.set(f.path, result.text);
+            entries[f.path] = { code: comments.codeHash(result.text, f.path), by: 'devassist', model: ai.model, comments: result.ids };
+            done.push({ path: f.path, before: before.get(f.path), after: result.text, entry: f.entry, from: f.from, added: result.added, unstaged: unstaged.has(f.path) });
+            dropped += result.dropped;
+            log(`Comments: ${f.path}: ${result.added} added${result.dropped ? `, ${result.dropped} dropped because they could not be placed safely` : ''}.`);
+          } catch (err) {
+            wrong[f.path] = err.message;
+          }
+        }
+        if (Object.keys(entries).length) comments.writeTracking(root, entries);
+        return wrong;
+      };
+
+      const groups = comments.planGroups(files, limit).map((g) => g.map((p) => files.find((f) => f.path === p)));
+      let inARow = 0;
+      for (let i = 0; i < groups.length && !stopped; i++) {
+        let left = groups[i];
+        progress.report({ message: `request ${i + 1} of ${groups.length}: ${names(left.map((f) => f.path))}`, increment: i ? 100 / groups.length : 0 });
+        let wrong = {};
+        for (let n = 1; n <= 2 && left.length && !token.isCancellationRequested; n++) {
+          try {
+            wrong = await attempt(left);
+          } catch (err) {
+            wrong = Object.fromEntries(left.filter((f) => !done.some((d) => d.path === f.path)).map((f) => [f.path, err.message]));
+          }
+          if (token.isCancellationRequested) break;
+          for (const [p, reason] of Object.entries(wrong)) log(`Comments: ${p} failed (attempt ${n} of 2): ${reason}`);
+          left = left.filter((f) => wrong[f.path]);
+        }
+        if (token.isCancellationRequested) break;
+        for (const f of left) failed.set(f.path, wrong[f.path]);
+        inARow = left.length === groups[i].length ? inARow + 1 : 0;
+        stopped = inARow >= COMMENTS_MAX_FAILURES && i < groups.length - 1;
+      }
+      cancelled = token.isCancellationRequested;
+    }
+  );
+
+  const total = done.reduce((n, d) => n + d.added, 0);
+  const parts = [`commented ${done.length} of ${files.length} file(s), ${total} comment(s) added.`];
+  if (dropped) parts.push(`${dropped} dropped because they could not be placed safely.`);
+  if (failed.size) {
+    const some = [...failed].slice(0, 3).map(([p, reason]) => `${p} (${reason.replace(/\.$/, '')})`).join(', ');
+    parts.push(`Failed: ${some}${failed.size > 3 ? ` and ${failed.size - 3} more` : ''}.`);
+  }
+  if (stopped) parts.push(`Stopped after ${COMMENTS_MAX_FAILURES} failed requests in a row.`);
+  if (cancelled) parts.push('Cancelled.');
+  log(`Comments: ${parts.join(' ')}`);
+  // Not awaited: the message stays until it is closed, which would block the next run.
+  const left = files.filter((f) => !done.some((d) => d.path === f.path)).map((f) => f.path);
+  showCommentResult(run, `DevAssist: ${parts.join(' ')}`, done, stopped ? left : [...failed.keys()]).catch((err) => {
+    log(`Comments: ${err.message}`);
+    vscode.window.showErrorMessage(`DevAssist: ${err.message}`);
+  });
+}
+
+async function showCommentResult(run, text, done, retry) {
+  const changed = done.filter((d) => d.before !== d.after);
+  let staged = false;
+  for (;;) {
+    const show = retry.length ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+    const pick = await show(text, ...(changed.length ? ['Review changes', 'Undo'] : []), ...(done.length && !staged ? ['Stage comments'] : []), ...(retry.length ? ['Retry failed'] : []), 'Details');
+    if (!pick) return;
+    if (pick === 'Review changes') await reviewComments(run.root, changed);
+    else if (pick === 'Details') channel.show();
+    else if (pick === 'Stage comments') staged = await stageComments(run.root, done);
+    else if (pick === 'Undo') return undoComments(run.root, done);
+    else {
+      return oneCommentRun(async () => {
+        if (await filesSaved(retry.map((p) => path.join(run.root, p)), 'commenting')) await runComments(run, retry);
+      });
+    }
+  }
+}
+
+const beforeTexts = new Map(); // uri -> text, for the diff view
+let beforeRun = 0;
+async function reviewComments(root, files) {
+  beforeRun++;
+  beforeTexts.clear();
+  const pairs = files.map((d) => {
+    const now = vscode.Uri.file(path.join(root, d.path));
+    const before = now.with({ scheme: BEFORE_SCHEME, authority: '', query: String(beforeRun) });
+    beforeTexts.set(before.toString(), d.before);
+    return [now, before, now];
+  });
+  try {
+    await vscode.commands.executeCommand('vscode.changes', 'DevAssist: new comments', pairs);
+  } catch { // VS Code before 1.86 has no view for several files
+    for (let i = 0; i < Math.min(pairs.length, 10); i++) {
+      await vscode.commands.executeCommand('vscode.diff', pairs[i][1], pairs[i][2], `${files[i].path} (new comments)`, { preview: false });
+    }
+  }
+}
+
+// Puts back the text from before the run, except in files that were edited since.
+function undoComments(root, done) {
+  const edited = [];
+  const entries = {};
+  for (const d of done) {
+    const file = path.join(root, d.path);
+    const open = vscode.workspace.textDocuments.some((x) => x.isDirty && x.uri.scheme === 'file' && samePath(x.uri.fsPath, file));
+    let now = null;
+    try { now = fs.readFileSync(file, 'utf8'); } catch { /* deleted */ }
+    if (open || now !== d.after) { edited.push(d.path); continue; }
+    if (d.before !== d.after) fs.writeFileSync(file, d.before, 'utf8');
+    entries[d.path] = d.entry || null;
+  }
+  comments.writeTracking(root, entries);
+  const count = Object.keys(entries).length;
+  log(`Comments: undid ${count} file(s).${edited.length ? ` Left alone, edited since: ${edited.join(', ')}.` : ''}`);
+  if (edited.length) vscode.window.showWarningMessage(`DevAssist: undid the comments in ${count} file(s). Left alone because they were edited since: ${edited.join(', ')}.`);
+  else vscode.window.showInformationMessage(`DevAssist: undid the comments in ${count} file(s).`);
+}
+
+// Stages the commented files and the tracking file, but no work of your own. Returns false when nothing was staged.
+async function stageComments(root, done) {
+  const tracked = new Set((await git(root, ['ls-files', '-z'])).split('\0'));
+  const skipped = [];
+  const stage = [];
+  for (const d of done) {
+    let now = null;
+    try { now = fs.readFileSync(path.join(root, d.path), 'utf8'); } catch { /* deleted */ }
+    if (!tracked.has(d.path)) skipped.push(`${d.path} (not added to git yet)`);
+    else if (d.unstaged || now !== d.after) skipped.push(`${d.path} (has other unstaged changes)`);
+    else stage.push(d.path);
+  }
+  if (stage.length) await git(root, ['--literal-pathspecs', 'add', '--', ...stage, comments.TRACKING_FILE]);
+  const text = `${stage.length ? `staged ${stage.length} commented file(s) and ${comments.TRACKING_FILE}` : 'nothing was staged'}.${skipped.length ? ` Not staged: ${skipped.join(', ')}.` : ''}`;
+  log(`Comments: ${text}`);
+  (skipped.length ? vscode.window.showWarningMessage : vscode.window.showInformationMessage)(`DevAssist: ${text}`);
+  return !!stage.length;
+}
+
+// Turns the before-commit check on or off for one repository. Problems are shown as notifications.
+async function saveCommentCheck(context, root, on) {
+  try {
+    const before = await cleaner.status(root);
+    if (!on) {
+      if (!before.check) return;
+      await cleaner.disableCheck(root);
+      log(`Check new files for comments: off for ${root}.`);
+      return;
+    }
+    const version = context.extension.packageJSON.version;
+    if (before.check && before.installed && before.checkVersion === version) return;
+    if (!(await cleaner.findPython())) throw new Error('Python 3.10 or later was not found. Install it, then save the settings again.');
+    const done = await cleaner.enableCheck(root, comments.hookRules(), version, confirmSharedHook);
+    log(done ? `Check new files for comments: on for ${root}.` : 'The check for comments was not turned on: the change to the shared hook was declined.');
+  } catch (err) {
+    log(`The check for comments could not be changed: ${err.message}`);
+    vscode.window.showErrorMessage(`DevAssist: the "Check new files before commit" setting was not changed. ${err.message}`);
+  }
+}
+
 /* --------------------------- Clean new files --------------------------- */
 // Logs a cleaner result and returns a one-line summary.
 function describeClean(result, verb) {
@@ -2562,6 +2873,12 @@ async function inspectNewFiles(context) {
   }
 }
 
+const confirmSharedHook = async (file) => (await vscode.window.showWarningMessage(
+  `DevAssist: add its checks to ${file}?`,
+  { modal: true, detail: 'This hook is outside the .git folder, so it may be committed with the project or used by other repositories. The added lines do nothing where the checks are not turned on.' },
+  'Add'
+)) === 'Add';
+
 // Applies the Settings form to one repository. Returns nothing; problems are shown as notifications.
 async function saveCleaning(context, root, clean) {
   try {
@@ -2575,12 +2892,7 @@ async function saveCleaning(context, root, clean) {
     const version = context.extension.packageJSON.version;
     if (before.on && before.installed && before.text === clean.text && before.images === clean.images && before.version === version) return;
     if (!(await cleaner.findPython())) throw new Error('Python 3.10 or later was not found. Install it, then save the settings again.');
-    const done = await cleaner.enable(root, clean, version, async (file) =>
-      (await vscode.window.showWarningMessage(
-        `DevAssist: add cleaning to ${file}?`,
-        { modal: true, detail: 'This hook is outside the .git folder, so it may be committed with the project or used by other repositories. The added lines do nothing where cleaning is not turned on.' },
-        'Add'
-      )) === 'Add');
+    const done = await cleaner.enable(root, clean, version, confirmSharedHook);
     log(done
       ? `Clean new files: on for ${root} (text: ${clean.text}, images: ${clean.images}).`
       : 'Clean new files was not turned on: the change to the shared hook was declined.');
@@ -2591,12 +2903,13 @@ async function saveCleaning(context, root, clean) {
 }
 
 // Shows what the pre-commit hook did, for commits made in VS Code or a terminal, and keeps the hook's
-// copy of the cleaner up to date.
+// copies of the cleaner and the check for comments up to date.
 class CleanWatcher {
   constructor(context) {
     this.context = context;
     this.watchers = [];
     this.seen = new Map(); // result file -> time of the last run already shown
+    this.onCommented = () => {};
     this.run = 0;
   }
 
@@ -2607,7 +2920,7 @@ class CleanWatcher {
     for (const { root } of repos) {
       try {
         const s = await cleaner.status(root);
-        if (s.on) states.push({ root, ...s });
+        if (s.on || s.check) states.push({ root, ...s });
       } catch (err) {
         log(`Clean new files: could not read the state of ${root}: ${err.message}`);
       }
@@ -2616,18 +2929,31 @@ class CleanWatcher {
     this.stop();
     const version = this.context.extension.packageJSON.version;
     for (const s of states) {
-      const file = path.join(s.home, 'last-run.json');
-      this.seen.set(file, (this.read(file) || {}).time);
-      const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(s.home), 'last-run.json'));
-      watcher.onDidChange(() => this.show(file, s.root));
-      watcher.onDidCreate(() => this.show(file, s.root));
-      this.watchers.push(watcher);
-      if (s.version === version && s.installed) continue;
+      for (const [name, show] of [...(s.on ? [['last-run.json', this.show]] : []), ...(s.check ? [['last-check.json', this.showCheck]] : [])]) {
+        const file = path.join(s.home, name);
+        this.seen.set(file, (this.read(file) || {}).time);
+        const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(s.home), name));
+        const changed = () => {
+          const result = this.read(file);
+          if (!result || result.time === this.seen.get(file)) return;
+          this.seen.set(file, result.time);
+          show.call(this, result, s.root);
+        };
+        watcher.onDidChange(changed);
+        watcher.onDidCreate(changed);
+        this.watchers.push(watcher);
+      }
+      if (s.installed && (!s.on || s.version === version) && (!s.check || s.checkVersion === version)) continue;
       // A shared hook is only ever changed from Settings, where the user is asked.
       if (s.installed || !s.shared) {
-        await cleaner.enable(s.root, s, version, async () => false)
-          .then(() => log(`Clean new files: updated the hook in ${s.root}.`), (err) => log(`Clean new files: could not update the hook in ${s.root}: ${err.message}`));
-      } else log(`Clean new files is on for ${s.root}, but its hook is missing. Save the settings again to add it.`);
+        try {
+          if (s.on) await cleaner.enable(s.root, s, version, async () => false);
+          if (s.check) await cleaner.enableCheck(s.root, comments.hookRules(), version, async () => false);
+          log(`Checks before commit: updated the hook in ${s.root}.`);
+        } catch (err) {
+          log(`Checks before commit: could not update the hook in ${s.root}: ${err.message}`);
+        }
+      } else log(`Checks before commit are on for ${s.root}, but the hook is missing. Save the settings again to add it.`);
     }
   }
 
@@ -2639,10 +2965,37 @@ class CleanWatcher {
     }
   }
 
-  show(file, root) {
-    const result = this.read(file);
-    if (!result || result.time === this.seen.get(file)) return;
-    this.seen.set(file, result.time);
+  // New files without comments stopped a commit, or there is something to know about one that went through.
+  showCheck(result, root) {
+    if (result.error) {
+      log(`Commit stopped in ${root}, new files could not be checked for comments: ${result.error}`);
+      toastWithDetails(vscode.window.showErrorMessage, `commit stopped, new files could not be checked for comments. ${result.error}`);
+      return;
+    }
+    const some = (list) => list.slice(0, 3).join(', ') + (list.length > 3 ? ` and ${list.length - 3} more` : '');
+    if (!result.missing.length) {
+      const text = [
+        result.changed.length ? `Changed since they were commented: ${some(result.changed)}.` : '',
+        result.unstaged ? `${comments.TRACKING_FILE} has changes that were not in this commit.` : ''
+      ].filter(Boolean).join(' ');
+      log(`Commit in ${root}: ${text}`);
+      toastWithDetails(vscode.window.showInformationMessage, text);
+      return;
+    }
+    log(`Commit stopped in ${root}, new files without comments: ${result.missing.join(', ')}`);
+    vscode.window.showWarningMessage(
+      `DevAssist: commit stopped. ${result.missing.length} new file(s) have no comments yet: ${some(result.missing)}.`, 'Comment new files', 'Mark as done', 'Details'
+    ).then(async (pick) => {
+      if (pick === 'Comment new files') await oneCommentRun(() => commentFiles(this.context, root, { only: result.missing }));
+      else if (pick === 'Mark as done') {
+        comments.markDone(root, result.missing.filter((p) => fs.existsSync(path.join(root, p))));
+        vscode.window.showInformationMessage(`DevAssist: marked as done in ${comments.TRACKING_FILE}. Stage that file and commit again.`);
+      } else if (pick) channel.show();
+      this.onCommented();
+    }).catch((err) => vscode.window.showErrorMessage(`DevAssist: ${err.message}`));
+  }
+
+  show(result, root) {
     if (result.error) {
       log(`Commit stopped in ${root}, new files were not cleaned: ${result.error}`);
       toastWithDetails(vscode.window.showErrorMessage, `commit stopped, new files were not cleaned. ${result.error}`);
@@ -2770,6 +3123,21 @@ class SidebarProvider {
     this.lastGitLog = line;
     this.watchGit(this.gitState && this.gitState.inRepo ? this.gitState.root : undefined);
     this.refresh();
+    this.countComments(state.root);
+  }
+
+  // Shows how many files are commented. Not awaited by refreshGit: the first count reads every file.
+  async countComments(root) {
+    const run = (this.countRun = (this.countRun || 0) + 1);
+    let text = '';
+    try {
+      const files = root ? await comments.inventory(root) : [];
+      const changed = files.filter((f) => f.status === 'changed').length;
+      if (files.length) text = `${files.filter((f) => f.status !== 'none').length} of ${files.length} files commented${changed ? `, ${changed} changed since` : ''}.`;
+    } catch (err) {
+      text = err.message;
+    }
+    if (this.view && run === this.countRun) this.view.webview.postMessage({ type: 'commentCount', text });
   }
 
   // Keeps the commit list and version current: re-reads git when HEAD, a branch or a tag changes
@@ -2833,16 +3201,17 @@ class SidebarProvider {
       portfolioSite: g.get(PORTFOLIO_SITE_KEY, ''),
       ...getAutomation(this.context),
       azure: getAzureSettings(this.context),
+      comments: { ...getCommentSettings(this.context), root: clean ? root : '', name: root ? path.basename(root) : '', check: !!(clean && clean.check) },
       clean: clean ? { root, name: path.basename(root), on: clean.on, text: clean.text, images: clean.images } : { failed: cleanError },
       open: g.get(SETTINGS_OPEN_KEY, {}),
       target: SETTINGS_TARGETS.includes(target) ? target : ''
     });
     if (!clean) return;
     const python = await cleaner.findPython();
-    const hook = clean.on ? (clean.installed ? 'Hook installed' : 'Hook missing, save to add it') : 'Hook not installed';
+    const hook = clean.on || clean.check ? (clean.installed ? 'Hook installed' : 'Hook missing, save to add it') : 'Hook not installed';
     this.view.webview.postMessage({
       type: 'cleanStatus',
-      ok: !!python && (!clean.on || clean.installed),
+      ok: !!python && (!(clean.on || clean.check) || clean.installed),
       python: !!python,
       installed: clean.installed,
       text: `${hook}. ${python ? `Python ${python.version} found.` : 'Python 3.10 or later was not found.'}`
@@ -2968,6 +3337,9 @@ class SidebarProvider {
           this.refreshGit();
           break;
         }
+        case 'commentFiles':
+          await vscode.commands.executeCommand('devAssist.commentFiles', { redo: !!msg.redo });
+          break;
         case 'inspectNewFiles':
           await inspectNewFiles(this.context);
           this.refreshGit();
@@ -3057,6 +3429,8 @@ class SidebarProvider {
           await g.update(RELEASE_TITLE_KEY, RELEASE_TITLES.includes(msg.releaseTitle) ? msg.releaseTitle : 'version');
           await g.update(GITHUB_USER_KEY, String(msg.githubUser || '').trim().replace(/^@/, ''));
           await g.update(PORTFOLIO_SITE_KEY, String(msg.portfolioSite || '').trim());
+          const com = msg.comments || {};
+          await g.update(COMMENTS_KEY, { provider: getProvider(com.provider).id, model: String(com.model || '').trim(), limitMb: Number(com.limitMb) });
           const az = msg.azure || {};
           await g.update(AZURE_SEND_KEY, AZURE_SENDS.includes(az.send) ? az.send : 'off');
           await g.update(AZURE_CONTAINER_KEY, String(az.container || '').trim());
@@ -3069,6 +3443,7 @@ class SidebarProvider {
           const clean = msg.clean || {};
           if ((await workspaceRepos()).some((r) => r.root === clean.root)) {
             await saveCleaning(this.context, clean.root, { on: !!clean.on, text: !!clean.text, images: !!clean.images });
+            await saveCommentCheck(this.context, clean.root, !!(msg.comments || {}).check);
           }
           log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, release title: ${msg.releaseTitle}, Azure upload: ${AZURE_SENDS.includes((msg.azure || {}).send) ? msg.azure.send : 'off'}.`);
           this.onSettingsSaved();
@@ -3126,12 +3501,14 @@ function activate(context) {
   channel = vscode.window.createOutputChannel('DevAssist');
   context.subscriptions.push(channel);
   log(`DevAssist ${context.extension ? context.extension.packageJSON.version : ''} activated.`);
+  if (!comments.useTypeScript(vscode.env.appRoot)) log('VS Code\'s TypeScript was not found: JSX and TSX files can\'t be commented.');
   const store = new Store(path.join(context.globalStorageUri.fsPath, 'items'));
   const sidebar = new SidebarProvider(context, store);
   migrateSettings(context);
   const release = new AutoRelease(context);
   release.onOverrideCleared = (root) => sidebar.overrideCleared(root);
   const cleanWatcher = new CleanWatcher(context);
+  cleanWatcher.onCommented = () => sidebar.refreshGit();
   cleanWatcher.start(); // only reports on commits, so unlike the automation it need not wait
   sidebar.onSettingsSaved = () => { release.start(); cleanWatcher.start(); };
   sidebar.onRepoChanged = () => { if (release.root !== sidebar.gitState.root) release.start(); };
@@ -3171,6 +3548,11 @@ function activate(context) {
       if (ai) await onePortfolioRun(async () => retakePictures(context, presetText, ai, await activeRepo(context)));
     }),
     command('devAssist.resendLogs', () => oneLogsJob('Resend logs', async () => resendLogs(context, await activeRepo(context)))),
+    command('devAssist.commentFiles', async (options) => {
+      await oneCommentRun(async () => commentFiles(context, await activeRepo(context), { redo: !!(options && options.redo) }));
+      sidebar.refreshGit();
+    }),
+    vscode.workspace.registerTextDocumentContentProvider(BEFORE_SCHEME, { provideTextDocumentContent: (uri) => beforeTexts.get(uri.toString()) || '' }),
     command('devAssist.inspectNewFiles', async () => {
       await inspectNewFiles(context);
       sidebar.refreshGit();
