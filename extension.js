@@ -1546,7 +1546,7 @@ async function codeMap(context, root) {
       const { warnings, ...graph } = await codemap.buildGraph(sources, config, repo.split('/')[1]);
       if (token.isCancellationRequested) return null;
       const { version } = await filledVersion(root, commit, await listCommits(root));
-      const map = { schema: codemap.SCHEMA, repository: repo, version: version || (await branchTag(root)).replace(/^v/i, ''), commit, generated: new Date().toISOString().slice(0, 10), ...graph };
+      const map = { schema: codemap.SCHEMA, repository: repo, version: version || (await branchTag(root)).replace(/^v/i, ''), commit, generated: new Date().toLocaleDateString('en-CA'), ...graph };
       if (!(await isPushed(root, commit))) warnings.unshift('This commit is not on GitHub yet, so the "View on GitHub" links would not work. Push it before you publish.');
       if (await codemap.hasUncommitted(root)) warnings.push('You have uncommitted changes. They are not on the map, which is made from the last commit.');
       if (skipped.length) warnings.push(`Left out because they are very large: ${skipped.join(', ')}.`);
