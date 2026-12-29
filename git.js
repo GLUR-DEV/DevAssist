@@ -245,6 +245,52 @@ async function versionTags(root, hash, remote = new Map()) {
   return [...new Set(names)].filter((t) => VERSION_TAG_RE.test(t));
 }
 
+// Oldest first. A pre-release such as 1.2.0-beta.1 comes before 1.2.0.
+function compareVersions(a, b) {
+  const [coreA, preA = ''] = a.split(/-(.*)/);
+  const [coreB, preB = ''] = b.split(/-(.*)/);
+  const x = coreA.split('.').map(Number);
+  const y = coreB.split('.').map(Number);
+  const core = x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+  if (core || preA === preB) return core;
+  if (!preA || !preB) return preA ? -1 : 1;
+  return preA.localeCompare(preB, 'en', { numeric: true });
+}
+
+const tagVersion = (tag) => tag.replace(/^v/i, '');
+const highestTag = (tags) => tags.filter((t) => VERSION_TAG_RE.test(t)).sort((a, b) => compareVersions(tagVersion(a), tagVersion(b))).pop() || '';
+
+// The newest version tag at or before HEAD on the current branch, or ''. Several on one commit: the highest.
+async function branchTag(root) {
+  let out;
+  try {
+    out = await git(root, ['log', '--no-color', '--simplify-by-decoration', '--decorate-refs=refs/tags', '--format=%D', 'HEAD']);
+  } catch {
+    return ''; // no commits yet
+  }
+  for (const line of out.split('\n')) {
+    const tag = highestTag(line.split(', ').filter((n) => n.startsWith('tag: ')).map((n) => n.slice(5).trim()));
+    if (tag) return tag;
+  }
+  return '';
+}
+
+// Every version that has a tag in this copy of the repository, on any branch.
+async function taggedVersions(root) {
+  return new Set((await git(root, ['tag', '--list'])).split('\n').map((t) => t.trim()).filter((t) => VERSION_TAG_RE.test(t)).map(tagVersion));
+}
+
+// What the sidebar's version field is filled with: { version, source, tag }, with version '' when nothing was found.
+async function filledVersion(root, selection, commits) {
+  const tag = selection === UNCOMMITTED ? await branchTag(root) : highestTag(await versionTags(root, selection));
+  if (tag) return { version: tagVersion(tag), source: `From tag ${tag}`, tag };
+  const version = await versionFor(root, selection, commits);
+  if (!VERSION_TAG_RE.test(version)) return { version: '', source: '', tag: '' };
+  if (selection === UNCOMMITTED) return { version, source: 'From package.json, because there is no version tag yet', tag: '' };
+  const commit = commits.find((c) => c.hash === selection);
+  return { version, source: versionFromText(commit && commit.subject) ? 'From the commit message' : 'From package.json in this commit', tag: '' };
+}
+
 // Creates an annotated tag on `hash` (unless it already exists locally) and pushes it.
 async function createAndPushTag(root, remote, tag, hash, existsLocally) {
   if (!existsLocally) await git(root, ['tag', '-a', tag, '-m', tag, hash]);
@@ -358,6 +404,7 @@ async function changesSincePush(root) {
 module.exports = {
   git,
   findRepos, diffRange, changesSincePush, commitFiles, trackedFiles, readFileAt, hasLocalChanges, headHash, commitFile, pushBranch,
+  compareVersions, branchTag, taggedVersions, filledVersion,
   pushState, tagTarget, isPushed, pushedAt, remoteTags, versionTags, createAndPushTag,
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFromText, versionFor, previousVersion, githubRepo
 };

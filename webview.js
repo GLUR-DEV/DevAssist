@@ -161,6 +161,11 @@ function getHtml(cspSource) {
   }
   .group-value.warn { color: var(--vscode-errorForeground); }
   .group-body { padding: 8px 12px 14px 20px; }
+  #main > .groups { margin-bottom: 12px; }
+  .notice { margin-bottom: 8px; }
+  .notice:empty { display: none; }
+  .version-note.err { color: var(--vscode-errorForeground); }
+  .version-note button { padding: 0 4px; font-size: 1em; }
   .general { margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, var(--vscode-contrastBorder, rgba(128, 128, 128, 0.35)))); }
   .savebar {
     position: sticky; bottom: 0; z-index: 1;
@@ -305,28 +310,34 @@ function getHtml(cspSource) {
   </div>
 
   <div id="main">
-  <div class="composer">
-    <input id="title" type="text" placeholder="Title (required)" />
-    <textarea id="content" placeholder="Paste raw text here…"></textarea>
-    <div class="promptcfg">
-      <div class="row">
-        <select id="pProvider" title="AI provider for this prompt (required)"><option value="">Provider…</option></select>
-        <input id="pModel" type="text" spellcheck="false" autocomplete="off" placeholder="Model (required)" title="Model for this prompt (required)" />
+  <div id="notice" class="status notice" role="status"></div>
+  <div class="groups">
+    <details id="promptGroup" class="group">
+      <summary><span class="group-name">New prompt</span><span id="promptSummary" class="group-value"></span></summary>
+      <div class="composer group-body">
+        <input id="title" type="text" placeholder="Title (required)" />
+        <textarea id="content" placeholder="Paste raw text here…"></textarea>
+        <div class="promptcfg">
+          <div class="row">
+            <select id="pProvider" title="AI provider for this prompt (required)"><option value="">Provider…</option></select>
+            <input id="pModel" type="text" spellcheck="false" autocomplete="off" placeholder="Model (required)" title="Model for this prompt (required)" />
+          </div>
+          <select id="pAttach" title="What to send with this prompt (required)">
+            <option value="">Attachments…</option>
+            <option value="none">None</option>
+            <option value="diff">Git diff</option>
+            <option value="project">Project files</option>
+            <option value="diff+project">Git diff + project files</option>
+          </select>
+          <span class="hint">Provider, model and attachments are required. They are saved with the prompt as a JSON file, for pasted text and .txt uploads alike.</span>
+        </div>
+        <div class="row">
+          <button id="save" class="primary" disabled>Save</button>
+          <button id="upload" class="secondary" disabled>Upload .txt</button>
+        </div>
+        <div id="status" class="status"></div>
       </div>
-      <select id="pAttach" title="What to send with this prompt (required)">
-        <option value="">Attachments…</option>
-        <option value="none">None</option>
-        <option value="diff">Git diff</option>
-        <option value="project">Project files</option>
-        <option value="diff+project">Git diff + project files</option>
-      </select>
-      <span class="hint">Provider, model and attachments are required. They are saved with the prompt as a JSON file, for pasted text and .txt uploads alike.</span>
-    </div>
-    <div class="row">
-      <button id="save" class="primary" disabled>Save</button>
-      <button id="upload" class="secondary" disabled>Upload .txt</button>
-    </div>
-    <div id="status" class="status"></div>
+    </details>
   </div>
 
   <div id="repoRow" class="commitpick" hidden>
@@ -340,9 +351,9 @@ function getHtml(cspSource) {
       <select id="commit"><option value="uncommitted">Uncommitted changes</option></select>
       <button id="refreshGit" class="ghost" title="Reload commits">↻</button>
     </div>
-    <label for="versionOverride">Version override<span id="versionRepo"></span> <span class="hint">(optional)</span></label>
-    <input id="versionOverride" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. 0.8.3" />
-    <span class="hint">Used instead of the version found in the commit or package.json, and instead of the version prompt. Saved for this repository, and cleared once autotag has used it. Leave empty to detect it.</span>
+    <label for="version">Version<span id="versionRepo"></span> <span class="hint">(required)</span></label>
+    <input id="version" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. 1.2.3" aria-describedby="versionNote" disabled />
+    <span id="versionNote" class="hint version-note"><span id="versionText" role="status"></span> <button id="versionReset" class="ghost" type="button" title="Go back to the filled-in version" hidden>Reset</button></span>
     <label for="allKind">Logs for all versions</label>
     <div class="row">
       <select id="allKind">
@@ -382,36 +393,119 @@ function getHtml(cspSource) {
     if (text) statusTimer = setTimeout(function () { setStatus(''); }, 2500);
   }
 
+  // For messages that are not about a prompt: shown above the New prompt dropdown.
+  var noticeTimer;
+  function setNotice(text, cls) {
+    $('notice').textContent = text;
+    $('notice').className = 'status notice ' + (cls || '');
+    clearTimeout(noticeTimer);
+    if (text) noticeTimer = setTimeout(function () { setNotice(''); }, 2500);
+  }
   titleEl.addEventListener('input', function () { titleEl.classList.remove('invalid'); });
   $('refreshGit').addEventListener('click', function () { vscode.postMessage({ type: 'refreshGit' }); });
 
   var providerList = [];
-  // Version override: optional X.Y.Z (leading v allowed). The extension keeps one per repository.
-  var versionEl = $('versionOverride');
+  var versionEl = $('version'); // X.Y.Z, leading v allowed
   var VERSION_OK = /^v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.]+)?$/i;
   var pProviderEl = $('pProvider'), pModelEl = $('pModel'), pAttachEl = $('pAttach');
   var saved = vscode.getState() || {};
   var pProviderWanted = saved.pProvider || '';
-  var versionRoot = null; // the repository the field belongs to
   pModelEl.value = saved.pModel || '';
   pAttachEl.value = saved.pAttach || '';
+  titleEl.value = saved.title || '';
+  contentEl.value = saved.content || '';
+  // Kept while the sidebar is hidden, when VS Code discards the page.
   function saveState() {
-    vscode.setState({ pProvider: pProviderEl.value || pProviderWanted, pModel: pModelEl.value, pAttach: pAttachEl.value });
+    vscode.setState({
+      pProvider: pProviderEl.value || pProviderWanted, pModel: pModelEl.value, pAttach: pAttachEl.value,
+      title: titleEl.value, content: contentEl.value
+    });
   }
-  versionEl.addEventListener('input', function () {
-    versionEl.classList.remove('invalid');
-    vscode.postMessage({ type: 'versionOverride', root: versionRoot, value: versionEl.value });
+  function syncDraft() { $('promptSummary').textContent = titleEl.value.trim() || contentEl.value.trim() ? 'Draft' : ''; }
+  [titleEl, contentEl].forEach(function (el) {
+    el.addEventListener('input', function () { saveState(); syncDraft(); });
   });
-  // Shows the selected repository's override. A refresh never replaces what is being typed.
+  syncDraft();
+
+  // Version: what the person typed, else what the extension found for the selected commit. Only a typed version is
+  // stored (one per repository), and only that one is used by autotag.
+  var version = {
+    root: null, // the repository the field belongs to
+    loaded: false,
+    typed: '',
+    filled: null, // { version, source }, or null while it is being looked up
+    filledFor: '', // the commit that filled belongs to
+    stamp: 0,
+    problem: ''
+  };
+  var plainVersion = function (v) { return v.trim().replace(/^v/i, ''); };
+  function showVersion() {
+    var v = version;
+    var wanted = v.typed || (v.filled && v.filled.version) || '';
+    var emptied = document.activeElement === versionEl && !versionEl.value.trim(); // about to type
+    if (!emptied && versionEl.value.trim() !== wanted) versionEl.value = wanted;
+    versionEl.disabled = !v.root;
+    if (VERSION_OK.test(versionEl.value.trim())) v.problem = '';
+    versionEl.classList.toggle('invalid', !!v.problem);
+    $('versionNote').classList.toggle('err', !!v.problem);
+    $('versionReset').hidden = !v.typed;
+    $('versionText').textContent = v.problem
+      || (!v.loaded ? 'Looking up the version…'
+        : !v.root ? 'No git repository was found, so no version can be set.'
+        : v.typed ? (VERSION_OK.test(v.typed) ? 'Typed by you, used by autotag.' : 'Use a version like 1.2.3 or 1.2.3-beta.1.')
+        : !v.filled ? 'Looking up the version…'
+        : v.filled.source || 'No version was found. Enter one such as 1.2.3.');
+  }
+  showVersion();
+  function typeVersion(text) {
+    version.typed = version.filled && plainVersion(text) === version.filled.version ? '' : text.trim();
+    version.problem = '';
+    vscode.postMessage({ type: 'versionOverride', root: version.root, value: version.typed });
+    showVersion();
+  }
+  versionEl.addEventListener('input', function () { typeVersion(versionEl.value); });
+  versionEl.addEventListener('blur', function () { setTimeout(showVersion, 0); }); // refills an emptied field
+  $('versionReset').addEventListener('click', function () { typeVersion(''); versionEl.focus(); });
+  // Finds the version of the commit chosen under "Git diff from".
+  function lookUpVersion(git) {
+    var commit = $('commit').value;
+    if (version.filledFor !== commit) version.filled = null;
+    version.filledFor = commit;
+    if (commit === 'uncommitted') version.filled = git.filled || { version: '', source: '' };
+    else vscode.postMessage({ type: 'commitVersion', root: version.root, commit: commit });
+  }
+  var lastGit = {};
+  $('commit').addEventListener('change', function () {
+    version.problem = '';
+    lookUpVersion(lastGit);
+    showVersion();
+  });
+  // A refresh never replaces what is being typed.
   function renderVersion(git) {
     var root = git.root || '';
-    var switched = root !== versionRoot;
-    versionRoot = root;
+    var switched = root !== version.root;
+    lastGit = git;
+    version.root = root;
+    version.loaded = !!git.loaded;
     $('versionRepo').textContent = root ? ' for ' + root.split(/[\\\\/]/).pop() : '';
-    if (switched || (root && document.activeElement !== versionEl)) {
-      versionEl.value = git.versionOverride || '';
-      versionEl.classList.remove('invalid');
-    }
+    if (switched) { version.filledFor = ''; version.problem = ''; }
+    if (switched || document.activeElement !== versionEl) version.typed = git.typedVersion || '';
+    if (root && (switched || git.stamp !== version.stamp || version.filledFor !== $('commit').value)) lookUpVersion(git);
+    version.stamp = git.stamp;
+    showVersion();
+  }
+  // The version to run a preset with, or null after pointing at the field.
+  function versionToRun(needed) {
+    var text = versionEl.value.trim();
+    if (VERSION_OK.test(text)) return text;
+    if (!needed || !version.root) return '';
+    version.problem = !version.typed && !version.filled ? 'The version is still being looked up. Try again in a moment.'
+      : text ? 'Use a version like 1.2.3 or 1.2.3-beta.1 to run this preset.'
+      : 'Enter a version such as 1.2.3 to run this preset.';
+    showVersion();
+    versionEl.focus({ preventScroll: true });
+    versionEl.scrollIntoView({ block: 'center' });
+    return null;
   }
 
   // Save and Upload .txt stay disabled until provider, model and attachments are all filled in.
@@ -471,6 +565,11 @@ function getHtml(cspSource) {
   }
   $('repo').addEventListener('change', function () {
     $('commit').value = 'uncommitted';
+    version.root = null; // nothing runs with the other repository's version while this one loads
+    version.loaded = false;
+    version.typed = '';
+    version.filled = null;
+    showVersion();
     vscode.postMessage({ type: 'setRepo', root: $('repo').value });
   });
   $('generateAll').addEventListener('click', function () { vscode.postMessage({ type: 'generateAll', kind: $('allKind').value }); });
@@ -570,13 +669,8 @@ function getHtml(cspSource) {
       var actions = document.createElement('div');
       actions.className = 'actions';
       actions.appendChild(ghost('Run', '', function () {
-        var ver = versionEl.value.trim();
-        if (ver && !VERSION_OK.test(ver)) {
-          versionEl.classList.add('invalid');
-          versionEl.focus();
-          setStatus('Version override must look like 1.2.3 or 1.2.3-beta.1.', 'err');
-          return;
-        }
+        var ver = versionToRun(p.usesVersion);
+        if (ver === null) return;
         vscode.postMessage({ type: 'runPreset', id: p.id, commit: $('commit').value, version: ver });
       }));
       actions.appendChild(ghost('Open', '', function () { vscode.postMessage({ type: 'openPreset', id: p.id }); }));
@@ -660,7 +754,7 @@ function getHtml(cspSource) {
   }
   // Settings groups. The person's own clicks are remembered; a group opened by an error or a notification is not.
   var GROUPS = ['ai', 'publishing', 'clean', 'azure'];
-  GROUPS.forEach(function (id) {
+  GROUPS.concat('prompt').forEach(function (id) {
     $(id + 'Group').querySelector('summary').addEventListener('click', function () {
       vscode.postMessage({ type: 'settingsGroup', id: id, open: !$(id + 'Group').open });
     });
@@ -893,9 +987,12 @@ function getHtml(cspSource) {
   $('browseReadme').addEventListener('click', function (ev) { ev.preventDefault(); vscode.postMessage({ type: 'browseReadme' }); });
   $('cancelSettings').addEventListener('click', function () { showSettings(false); });
 
+  var promptRestored = false; // later refreshes leave the dropdown as it is
   window.addEventListener('message', function (e) {
     var msg = e.data;
     if (msg.type === 'items') {
+      if (!promptRestored) $('promptGroup').open = !!msg.promptOpen;
+      promptRestored = true;
       attachments = msg.attachments || {};
       presetModels = msg.presetModels || {};
       presetDefaults = msg.presetDefaults || {};
@@ -907,11 +1004,18 @@ function getHtml(cspSource) {
         $('gittext').textContent = msg.git.text;
         $('gitstatus').className = 'gitstatus' + (msg.git.inRepo ? ' repo' : '');
         renderRepos(msg.git);
-        renderVersion(msg.git);
         renderCommits(msg.git);
+        renderVersion(msg.git); // after the commits: it depends on the chosen one
       }
     }
-    if (msg.type === 'overrideCleared' && msg.root === versionRoot) versionEl.value = '';
+    if (msg.type === 'versionTyped' && msg.root === version.root) {
+      version.typed = msg.value;
+      showVersion();
+    }
+    if (msg.type === 'commitVersion' && msg.root === version.root && msg.commit === $('commit').value) {
+      version.filled = msg.filled;
+      showVersion();
+    }
     if (msg.type === 'showSettings') {
       st.providers = msg.providers || [];
       st.keys = msg.keys || {};
@@ -1008,11 +1112,13 @@ function getHtml(cspSource) {
     if (msg.type === 'readmePicked') { $('readmePath').value = msg.value || ''; }
     if (msg.type === 'settingsSaved') {
       showSettings(false);
-      setStatus('Settings saved ✓', 'ok');
+      setNotice('Settings saved ✓', 'ok');
     }
     if (msg.type === 'saved') {
       titleEl.value = '';
       contentEl.value = '';
+      saveState();
+      syncDraft();
       setStatus('Saved ✓', 'ok');
     }
   });

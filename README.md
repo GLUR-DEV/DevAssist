@@ -66,7 +66,7 @@ The shipped presets name Claude Code, so changing the provider in Settings does 
 DevAssist finds the repository each workspace folder belongs to, plus repositories nested up to three levels inside it. Hidden, `node_modules` and `output` folders are not searched. When more than one is found, choose one under **Repository** in the sidebar. The choice is saved per workspace and applies to presets, git status, autotag and releases.
 
 1. Under **Git diff from**, pick **Uncommitted changes** or a commit. Uncommitted changes cover tracked files only. A commit covers only that commit's changes.
-2. Optionally enter a **Version override** such as `1.2.3`. Each repository has its own.
+2. Check the **Version**. It is filled in for you, and you can type another one. Each repository has its own.
 3. Pick the **Attachments** if the preset offers a choice.
 4. Click **Run**. **Open** shows the preset's prompt.
 
@@ -74,7 +74,13 @@ The prompt and attachments are sent to the selected provider's online service. M
 
 **Project files** sends the list of git-tracked files and the contents of readable ones. Lockfiles, binaries, license files, `README.md`, the chosen README, `node_modules/`, `output/` and files over 512 KB are listed without contents. Contents stop being added at a total of 2 MB.
 
-The version comes from the override first. Otherwise a selected commit uses the version in its message, then `package.json`. Uncommitted changes use `package.json`.
+`CommitMessage`, `Change&ReleaseLog`, `CreateReadme` and `UpdateReadme` need a version. The **Version** field is filled in like this:
+
+- **Uncommitted changes**: the newest version tag at or before the latest commit on the current branch, or the `package.json` version if there is no version tag. Only tags in your local copy count, so fetch tags made elsewhere.
+- **A commit**: the version from its tag, then its message, then its `package.json`.
+- **A version you type** is used instead, until you click **Reset** or it has been tagged. If you empty the field, it is filled in again when you leave it.
+
+If the version already has a tag, `CommitMessage` and `Change&ReleaseLog` ask which version uncommitted changes are for, so the logs of a released version are not replaced. Your choice is put in the field as a typed version.
 
 | Preset | Sends | Result |
 |---|---|---|
@@ -88,12 +94,12 @@ The version comes from the override first. Otherwise a selected commit uses the 
 
 ### Generate a changelog and release notes
 
-Run `Change&ReleaseLog`. If no version is found, you are asked for one. The files `CHANGELOG-vX-Y-Z.md` and `RELEASE_NOTES-vX-Y-Z.md` are saved to `output/vX.Y.Z/` and opened. They are then uploaded to Azure if you turned that on.
+Run `Change&ReleaseLog`. The files `CHANGELOG-vX-Y-Z.md` and `RELEASE_NOTES-vX-Y-Z.md` are saved to `output/vX.Y.Z/` and opened. They are then uploaded to Azure if you turned that on.
 
 To cover the whole history, choose **Changelogs and release logs**, **Changelogs** or **Release logs** under **Logs for all versions** in the sidebar and click **Generate all**:
 
 - It uses the `Change&ReleaseLog` prompt, provider and model, with one request per version.
-- Versions come from each commit's message or `package.json`. Commits without a version are left out, and the **Version override** is not used.
+- Versions come from each commit's message or `package.json`. Commits without a version are left out, and the **Version** field is not used.
 - Lockfile changes are left out, and very large diffs are cut off at 2 MB per version.
 - If some versions already have the files, you choose **Skip existing** or **Overwrite all**. You confirm before anything is sent.
 - Files are saved to each version's `output/vX.Y.Z/` folder. Nothing is committed, tagged or released.
@@ -113,7 +119,7 @@ To cover the whole history, choose **Changelogs and release logs**, **Changelogs
 
 ### Create or update your GitHub profile README
 
-Both presets read public GitHub data without signing in, so private repositories are never included. The profile is the owner of the active repository's GitHub remote, unless you enter a **GitHub username** in Settings. The **Git diff from** and **Version override** fields are not used.
+Both presets read public GitHub data without signing in, so private repositories are never included. The profile is the owner of the active repository's GitHub remote, unless you enter a **GitHub username** in Settings. The **Git diff from** and **Version** fields are not used.
 
 - `CreateProfileReadme` lists your public repositories with the six most recently pushed ticked. It writes a banner, contact links, an introduction, a card for each project and a tile for each skill. Clicking a card opens the project's code, and other links such as a live site are buttons under it. A site and its admin app can share one card.
 - `UpdateProfileReadme` starts from the README that is live on your profile and makes small edits, such as outdated descriptions, missing skills and broken links. It reads up to 20 repositories in full.
@@ -126,7 +132,7 @@ GitHub allows 60 requests an hour without signing in. A run uses two, plus one f
 
 ### Draft portfolio highlights
 
-Run `PortfolioHighlights`, or **DevAssist: Draft Portfolio Highlights** from the Command Palette. It works on the active repository. The **Git diff from** and **Version override** fields are not used.
+Run `PortfolioHighlights`, or **DevAssist: Draft Portfolio Highlights** from the Command Palette. It works on the active repository. The **Git diff from** and **Version** fields are not used.
 
 1. The first time, pick which project on your website the repository belongs to. The choice is remembered.
 2. Choose **Fresh draft** to look at every version, or **Changes only** to look at versions after your last draft or the newest approved highlight. **Changes only** is offered once the project has approved highlights and newer versions.
@@ -221,11 +227,11 @@ Turn on **Autotag** under **Publishing** in Settings. Automation stays idle in a
 
 Opening or reloading a window, saving settings and switching repositories never tag by themselves. If the latest commit was pushed from this computer while DevAssist was not active and has no version tag, a notification offers to **Tag** it. Close it and it is not offered again for that commit. Commits that arrive by pulling or switching branches are ignored. If git's log of ref changes (`core.logAllRefUpdates`) is turned off, DevAssist cannot recognise a push, so it offers the tag instead.
 
-The version comes from the repository's **Version override**, then the commit message, then `package.json`:
+The version comes from the one you typed under **Version** in the sidebar, then the commit message, then `package.json`. A version that was filled in for you is not used:
 
-- If the override and the commit message name different versions, you choose one. Cancelling leaves the commit untagged.
+- If the version you typed and the commit message name different versions, you choose one. Cancelling leaves the commit untagged.
 - If none is found, you are asked.
-- The override is cleared once a tag has been created and pushed.
+- The typed version is cleared once it has been tagged, and the field shows the new tag.
 
 A commit that already has a version tag, such as `v1.2.3` or `1.2.3`, does not get a different one. No tag is pushed if the remote already has it or it exists locally on another commit. Each decision is listed in the **DevAssist** output.
 
@@ -265,7 +271,7 @@ Uploads happen automatically after a preset saves matching files. **Generate all
 
 ### Save and find text
 
-In the sidebar, enter a title and text, choose a provider, model and attachments, then click **Save**. **Upload .txt** adds files using the same three choices. Saved items can be searched by title or content, opened and deleted. They have no **Run** button.
+In the sidebar, open **New prompt**, enter a title and text, choose a provider, model and attachments, then click **Save**. An unsaved title and text are kept while you use other sidebar views, and the closed dropdown shows **Draft**. **Upload .txt** adds files using the same three choices. Saved items can be searched by title or content, opened and deleted. They have no **Run** button.
 
 The same tasks are available from the Command Palette:
 
@@ -303,7 +309,7 @@ The form has four dropdowns, with README location, GitHub username and Portfolio
 | Below the dropdowns | Portfolio website | Where `PortfolioHighlights` reads your projects and changelogs | `https://glursolutions.com` |
 | Under each preset | Attachments | What the preset sends | Set by the preset |
 | Under each preset | Model row | Provider and model override | Set by the preset |
-| Sidebar | Version override | Version for presets, tags and releases, saved per repository and cleared after tagging | Empty |
+| Sidebar | Version | Version for presets. A typed one is also used for tags and releases, saved per repository and cleared after tagging | Newest version tag on the branch |
 
 Default models:
 

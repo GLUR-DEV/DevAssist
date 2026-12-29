@@ -6,7 +6,7 @@ const { getHtml } = require('./webview');
 const {
   UNCOMMITTED, findRepoRoot, currentBranch, listCommits, diffFor, versionFromText, versionFor, previousVersion, githubRepo
   , pushState, pushedAt, tagTarget, isPushed, remoteTags, versionTags, createAndPushTag, hasLocalChanges, headHash, commitFile, commitFiles, pushBranch, trackedFiles, readFileAt, changesSincePush
-  , findRepos, diffRange, git
+  , findRepos, diffRange, git, compareVersions, branchTag, taggedVersions, filledVersion
 } = require('./git');
 const { PROVIDERS, getProvider, generate } = require('./providers');
 const { findClaude, authStatus, AUTH_ENV } = require('./claudecode');
@@ -191,18 +191,20 @@ const AUTOTAG_KEY = 'devAssist.autoTag';
 const AUTORELEASE_KEY = 'devAssist.autoRelease';
 const RELEASE_TITLE_KEY = 'devAssist.releaseTitle'; // 'version' | 'commit'
 const RELEASE_TITLES = ['version', 'commit'];
-const SETTINGS_OPEN_KEY = 'devAssist.settingsOpen'; // { [group]: boolean }, the dropdowns left open in Settings
+const SETTINGS_OPEN_KEY = 'devAssist.settingsOpen'; // { [group]: boolean }, the dropdowns left open in Settings and the sidebar
 const SETTINGS_GROUPS = ['ai', 'publishing', 'clean', 'azure'];
 const SETTINGS_TARGETS = [...SETTINGS_GROUPS, 'githubUser', 'portfolioSite']; // where "Open Settings" buttons can lead
+const PROMPT_GROUP = 'prompt'; // the sidebar's New prompt dropdown
 const apiKeySecret = (providerId) => `devAssist.apiKey.${providerId}`;
 const ATTACHMENTS_KEY = 'devAssist.attachments'; // { [presetId]: 'none' | 'diff' | 'project' | 'diff+project' }
 const LEGACY_VERSION_OVERRIDE_KEY = 'devAssist.versionOverride'; // pre-1.5.3, one value shared by every repository
-const VERSION_OVERRIDE_PREFIX = 'devAssist.versionOverride:'; // + repoKey: sidebar "Version override", also used by autotag
+const VERSION_OVERRIDE_PREFIX = 'devAssist.versionOverride:'; // + repoKey: the version typed in the sidebar, also used by autotag. A filled-in version is never stored
 const DISMISSED_PREFIX = 'devAssist.dismissedTags:'; // + repoKey: commits whose offer to be tagged was closed
 const PRESET_MODELS_KEY = 'devAssist.presetModels'; // { [presetId]: { provider, model } } sidebar overrides
 const ATTACH_BOTH = 'diff+project';
 const ATTACHMENT_CHOICES = ['none', 'diff', 'project', ATTACH_BOTH]; // every value the attachments dropdown can hold
-const RELEASE_PRESET = 'Change&ReleaseLog.txt'; // needs a version and must return ===FILE: blocks
+const RELEASE_PRESET = 'Change&ReleaseLog.txt'; // must return ===FILE: blocks
+const COMMIT_PRESET = 'CommitMessage.txt'; // starts its message with the version
 // Preset file names are compared ignoring case and punctuation (UpdateReadme.txt == UpdateReadMe.txt,
 // Change_ReleaseLog.txt == Change&ReleaseLog.txt), so a renamed file is still recognised.
 const presetKey = (id) => String(id || '').toLowerCase().replace(/[^a-z0-9.]/g, '');
@@ -212,6 +214,7 @@ const CREATE_README_PRESET = 'CreateReadMe.txt'; // gets the whole project, retu
 const CREATE_PROFILE_PRESET = 'CreateProfileReadme.txt'; // gets the public GitHub profile, returns a new profile README
 const UPDATE_PROFILE_PRESET = 'UpdateProfileReadme.txt'; // the same plus the live profile README, returns EDIT blocks
 const GITHUB_USER_KEY = 'devAssist.githubUser'; // whose profile the profile presets read; '' = the owner of the origin remote
+const usesVersion = (id) => [RELEASE_PRESET, COMMIT_PRESET, README_PRESET, CREATE_README_PRESET].some((name) => isPreset(id, name)); // these need a version
 const PORTFOLIO_PRESET = 'PortfolioHighlights.txt'; // gets the published changelogs, returns highlights for the portfolio website's admin
 const PORTFOLIO_SITE_KEY = 'devAssist.portfolioSite'; // '' = portfolio.DEFAULT_SITE
 const PORTFOLIO_REPOS_KEY = 'devAssist.portfolioRepos'; // { ['owner/name' in lower case]: { slug, toVersion } | { off: true } }
@@ -425,12 +428,15 @@ async function readGitState(context) {
   const repos = await workspaceRepos();
   const root = await activeRepo(context);
   if (!root) return { inRepo: false, commits: [], repos };
+  const commits = await listCommits(root);
   return {
     inRepo: true,
     root,
     repos,
     branch: await currentBranch(root),
-    commits: await listCommits(root),
+    commits,
+    filled: await filledVersion(root, UNCOMMITTED, commits),
+    stamp: Date.now(),
     changes: await changesSincePush(root)
   };
 }
@@ -789,7 +795,7 @@ async function openUntitled(text, language) {
   await vscode.window.showTextDocument(doc, { preview: false });
 }
 
-// Version override from the sidebar. '' = none given, null = invalid, else 'X.Y.Z' (no leading v).
+// Version from the sidebar. '' = none given, null = invalid, else 'X.Y.Z' (no leading v).
 const VERSION_RE_FULL = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/i;
 function normalizeVersion(text) {
   const t = String(text || '').trim();
@@ -810,15 +816,47 @@ function versionedName(name, version) {
 }
 
 // Asks for a version by hand when none could be found. Returns 'X.Y.Z' (no leading v), or '' if cancelled.
-async function promptForVersion(reason) {
+// `released`: versions that are not accepted.
+async function promptForVersion(reason, released = new Set()) {
   const value = await vscode.window.showInputBox({
     title: 'DevAssist: version',
     prompt: `${reason} Enter the version to use (for example 1.2.3).`,
     placeHolder: '1.2.3',
     ignoreFocusOut: true,
-    validateInput: (t) => (/^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/i.test(t.trim()) ? undefined : 'Use a version like 1.2.3 or 1.2.3-beta.1')
+    validateInput: (t) => {
+      const v = normalizeVersion(t);
+      if (!v) return 'Use a version like 1.2.3 or 1.2.3-beta.1';
+      return released.has(v) ? `${v} is already released.` : undefined;
+    }
   });
   return value ? value.trim().replace(/^v/i, '') : '';
+}
+
+// Asks which version new work is for, because `version` already has a tag. Returns '' when cancelled.
+async function askNextVersion(root, version, released) {
+  const last = (await branchTag(root)).replace(/^v/i, '') || version;
+  const [core, pre] = last.split(/-(.*)/);
+  const [major, minor, patch] = core.split('.').map(Number);
+  const fromPackage = await versionFor(root, UNCOMMITTED, []);
+  const options = [
+    ...(VERSION_RE_FULL.test(fromPackage) && compareVersions(fromPackage, last) > 0 ? [[fromPackage, 'from package.json']] : []),
+    ...(pre ? [[core, 'final release']] : []),
+    [`${major}.${minor}.${patch + 1}`, 'patch'],
+    [`${major}.${minor + 1}.0`, 'minor'],
+    [`${major + 1}.0.0`, 'major']
+  ];
+  const items = [];
+  for (const [label, description] of options) {
+    const same = items.find((i) => i.label === label);
+    if (same) same.description += `, ${description}`;
+    else if (!released.has(label)) items.push({ label, description });
+  }
+  const other = { label: 'Other…', description: 'type a version' };
+  const pick = await vscode.window.showQuickPick([...items, other], {
+    title: `DevAssist: ${version} is already released`, placeHolder: 'Which version is this work for?', ignoreFocusOut: true
+  });
+  if (!pick) return '';
+  return pick === other ? promptForVersion(`${version} is already released.`, released) : pick.label;
 }
 
 // Asks before sending a very large request. Returns false when the person declines.
@@ -1484,10 +1522,11 @@ async function onePortfolioRun(task) {
   }
 }
 
-async function runPreset(context, presetsDir, preset, selection, versionOverride, root) {
-  const override = normalizeVersion(versionOverride);
-  if (override === null) {
-    return vscode.window.showWarningMessage('DevAssist: the version override must look like 1.2.3 or 1.2.3-beta.1.');
+// `onNewVersion(version)` is called when the person chose another version than `sidebarVersion`.
+async function runPreset(context, presetsDir, preset, selection, sidebarVersion, root, onNewVersion) {
+  let wanted = normalizeVersion(sidebarVersion);
+  if (wanted === null || (!wanted && root && usesVersion(preset.id))) {
+    return vscode.window.showWarningMessage('DevAssist: enter a version such as 1.2.3 or 1.2.3-beta.1 in the sidebar first.');
   }
   const ai = await readyAi(context, preset);
   if (!ai) return;
@@ -1521,11 +1560,17 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
       const what = selection === UNCOMMITTED ? 'There are no uncommitted changes' : 'The selected commit has no changes';
       return vscode.window.showWarningMessage(`DevAssist: ${what} to send.`);
     }
-    let version = override || (await versionFor(root, selection, commits));
-    if (isRelease && !version) {
-      version = await promptForVersion('No version was found in the commit message or package.json (or enter a Version override in the sidebar).');
-      if (!version) return vscode.window.showWarningMessage('DevAssist: no version was entered, so the release log was not generated.');
+    // New work must not be written up as a version that is already out: it would replace that version's logs.
+    if (selection === UNCOMMITTED && (isRelease || isPreset(preset.id, COMMIT_PRESET))) {
+      const released = await taggedVersions(root);
+      if (released.has(wanted)) {
+        const next = await askNextVersion(root, wanted, released);
+        if (!next) return log(`"${preset.title}" was cancelled: ${wanted} is already released and no other version was chosen.`);
+        wanted = next;
+        if (onNewVersion) await onNewVersion(next);
+      }
     }
+    const version = wanted || (await versionFor(root, selection, commits));
     ctx = {
       diff,
       version,
@@ -1551,7 +1596,7 @@ async function runPreset(context, presetsDir, preset, selection, versionOverride
       return vscode.window.showErrorMessage(`DevAssist: could not read the project files — ${err.message}`);
     }
     if (!proj.count) return vscode.window.showWarningMessage('DevAssist: no readable tracked files were found to send.');
-    ctx = ctx || { version: override || (await versionFor(root, UNCOMMITTED, [])), repo: await githubRepo(root) };
+    ctx = ctx || { version: wanted || (await versionFor(root, UNCOMMITTED, [])), repo: await githubRepo(root) };
     ctx.project = proj.text;
     if (isUpdateReadme) {
       try {
@@ -1979,14 +2024,14 @@ class AutoRelease {
     }
   }
 
-  // The version a commit would get: the repository's Version override, then the commit message, then package.json.
+  // The version a commit would get: the one typed in the sidebar, then the commit message, then package.json.
   // `conflict` is set when the first two name different versions.
   async plan(root, hash) {
     const commits = await listCommits(root);
     const subject = (commits.find((c) => c.hash === hash) || {}).subject || '';
     const saved = getVersionOverride(this.context, root);
     const override = normalizeVersion(saved);
-    if (override === null) log(`Ignoring the Version override "${saved}": it is not a valid version.`);
+    if (override === null) log(`Ignoring the version "${saved}" typed in the sidebar: it is not a valid version.`);
     const named = versionFromText(subject);
     return {
       subject, saved, override, named,
@@ -2057,15 +2102,15 @@ class AutoRelease {
       return;
     }
     if (plan.conflict && !mine.length) {
-      const useOverride = `v${plan.override} (override)`;
+      const useOverride = `v${plan.override} (typed in the sidebar)`;
       const useNamed = `v${plan.named} (commit message)`;
       const pick = await vscode.window.showWarningMessage(
         `DevAssist: which version should commit ${id} in ${path.basename(root)} get?`,
-        { modal: true, detail: `The Version override is ${plan.override}, but the commit message is "${plan.subject}". Cancel to leave the commit untagged.` },
+        { modal: true, detail: `The version typed in the sidebar is ${plan.override}, but the commit message is "${plan.subject}". Cancel to leave the commit untagged.` },
         useOverride, useNamed
       );
       if (!pick) {
-        log(`Tagging skipped: no choice was made between the override ${plan.override} and ${plan.named} in the commit message.`);
+        log(`Tagging skipped: no choice was made between the typed version ${plan.override} and ${plan.named} in the commit message.`);
         return;
       }
       version = pick === useOverride ? plan.override : plan.named;
@@ -2100,10 +2145,10 @@ class AutoRelease {
     }
     log(`Tagged ${id} as ${tag} and pushed it to ${st.remote}.`);
     vscode.window.showInformationMessage(`DevAssist: tagged commit ${id} in ${path.basename(root)} as ${tag} and pushed it to ${st.remote}.`);
-    // An override is for one tag. One typed since then is meant for the next.
+    // A typed version is for one tag. One typed since then is meant for the next.
     if (plan.saved && getVersionOverride(this.context, root) === plan.saved) {
       await setVersionOverride(this.context, root, '');
-      log(`Cleared the Version override ${plan.saved} for ${root}.`);
+      log(`Cleared the typed version ${plan.saved} for ${root}.`);
       this.onOverrideCleared(root);
     }
     if (release) await this.release(root, tag, version, plan.subject);
@@ -2399,7 +2444,13 @@ class SidebarProvider {
 
   // Re-reads repo detection and the commit list, then updates the sidebar.
   async refreshGit() {
-    this.gitState = await readGitState(this.context);
+    const state = await readGitState(this.context);
+    // A typed version that has become the newest tag is done, also when the tag was made outside DevAssist.
+    if (state.filled && state.filled.tag && normalizeVersion(getVersionOverride(this.context, state.root)) === state.filled.version) {
+      await setVersionOverride(this.context, state.root, '');
+      log(`Cleared the typed version ${state.filled.version} for ${state.root}: it is tagged.`);
+    }
+    this.gitState = state;
     const line = this.gitState && this.gitState.inRepo
       ? `Sidebar git state: ${this.gitState.root} · ${this.gitState.branch || '(no branch)'} · ${changesSummary(this.gitState)} (${this.gitState.commits.length} commit(s) in history).`
       : 'Sidebar git state: not a git repository.';
@@ -2409,14 +2460,14 @@ class SidebarProvider {
     this.refresh();
   }
 
-  // Keeps the commit list current: re-reads git when HEAD or a branch ref changes
-  // (commit, push, pull, checkout), whether it was done in VS Code, a terminal, or by DevAssist.
+  // Keeps the commit list and version current: re-reads git when HEAD, a branch or a tag changes
+  // (commit, push, pull, checkout, tag), whether it was done in VS Code, a terminal, or by DevAssist.
   watchGit(root) {
     if (root === this.watchedRoot) return;
     this.unwatchGit();
     if (!root) return;
     this.watchedRoot = root;
-    const pattern = new vscode.RelativePattern(root, '.git/{HEAD,packed-refs,refs/heads/**,refs/remotes/**}');
+    const pattern = new vscode.RelativePattern(root, '.git/{HEAD,packed-refs,refs/heads/**,refs/remotes/**,refs/tags/**}');
     this.gitWatcher = vscode.workspace.createFileSystemWatcher(pattern);
     const schedule = () => this.scheduleGitRefresh();
     this.gitWatcher.onDidChange(schedule);
@@ -2502,6 +2553,19 @@ class SidebarProvider {
         case 'versionOverride':
           if ((await workspaceRepos()).some((r) => r.root === msg.root)) await setVersionOverride(this.context, msg.root, String(msg.value || '').trim());
           break;
+        case 'commitVersion': {
+          const hash = String(msg.commit || '');
+          if (!/^[0-9a-f]{40,64}$/.test(hash) || !(await workspaceRepos()).some((r) => r.root === msg.root)) break;
+          let filled = { version: '', source: '' };
+          try {
+            const state = this.gitState;
+            filled = await filledVersion(msg.root, hash, state && state.root === msg.root ? state.commits : await listCommits(msg.root));
+          } catch (err) {
+            log(`The version of commit ${shortHash(hash)} could not be read: ${err.message}`);
+          }
+          this.view.webview.postMessage({ type: 'commitVersion', root: msg.root, commit: hash, filled });
+          break;
+        }
         case 'refreshGit':
           await workspaceRepos(true);
           await this.refreshGit();
@@ -2589,7 +2653,13 @@ class SidebarProvider {
         }
         case 'runPreset': {
           const preset = listPresets(this.presetsDir).find((p) => p.id === msg.id);
-          if (preset) await runPreset(this.context, this.presetsDir, preset, String(msg.commit || UNCOMMITTED), String(msg.version || ''), await activeRepo(this.context));
+          const root = await activeRepo(this.context);
+          if (preset) {
+            await runPreset(this.context, this.presetsDir, preset, String(msg.commit || UNCOMMITTED), String(msg.version || ''), root, async (version) => {
+              await setVersionOverride(this.context, root, version);
+              this.view.webview.postMessage({ type: 'versionTyped', root, value: version });
+            });
+          }
           this.refreshGit();
           break;
         }
@@ -2657,7 +2727,7 @@ class SidebarProvider {
           break;
         }
         case 'settingsGroup': {
-          if (!SETTINGS_GROUPS.includes(msg.id)) break;
+          if (![...SETTINGS_GROUPS, PROMPT_GROUP].includes(msg.id)) break;
           const g = this.context.globalState;
           await g.update(SETTINGS_OPEN_KEY, { ...g.get(SETTINGS_OPEN_KEY, {}), [msg.id]: !!msg.open });
           break;
@@ -2709,9 +2779,10 @@ class SidebarProvider {
     });
   }
 
-  // Empties the Version override field if it is showing this repository.
+  // Puts the filled-in version back if the field is showing this repository, then reads the new tag.
   overrideCleared(root) {
-    if (this.view) this.view.webview.postMessage({ type: 'overrideCleared', root });
+    if (this.view) this.view.webview.postMessage({ type: 'versionTyped', root, value: '' });
+    this.scheduleGitRefresh();
   }
 
   refresh() {
@@ -2725,7 +2796,8 @@ class SidebarProvider {
     this.view.webview.postMessage({
       type: 'items',
       items: this.store.search(this.lastQuery),
-      presets,
+      promptOpen: !!this.context.globalState.get(SETTINGS_OPEN_KEY, {})[PROMPT_GROUP],
+      presets: presets.map((p) => ({ ...p, usesVersion: usesVersion(p.id) })),
       attachments: getAttachments(this.context),
       presetModels: this.context.globalState.get(PRESET_MODELS_KEY, {}) || {},
       presetDefaults,
@@ -2734,7 +2806,10 @@ class SidebarProvider {
         ...gitStatusText(this.gitState),
         repos: this.gitState ? this.gitState.repos : [],
         root: (this.gitState && this.gitState.root) || '',
-        versionOverride: getVersionOverride(this.context, this.gitState && this.gitState.root),
+        loaded: !!this.gitState,
+        typedVersion: getVersionOverride(this.context, this.gitState && this.gitState.root),
+        filled: (this.gitState && this.gitState.filled) || null,
+        stamp: (this.gitState && this.gitState.stamp) || 0,
         commits: this.gitState ? this.gitState.commits.map((c) => ({ hash: c.hash, label: `${c.short} ${c.subject}` })) : []
       }
     });
