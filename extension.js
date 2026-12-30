@@ -221,6 +221,8 @@ const usesVersion = (id) => [RELEASE_PRESET, COMMIT_PRESET, README_PRESET, CREAT
 const PORTFOLIO_PRESET = 'PortfolioHighlights.txt'; // gets the published changelogs, returns highlights for the portfolio website's admin
 const PORTFOLIO_SITE_KEY = 'devAssist.portfolioSite'; // '' = portfolio.DEFAULT_SITE
 const CODEMAP_OFF_KEY = 'devAssist.codeMapOff'; // 'owner/name' in lower case, for repositories whose releases don't offer a new code map
+const AUTO_CODEMAP_PREFIX = 'devAssist.autoCodeMap:'; // + repoKey: whether a push makes a new code map
+const CODEMAP_DONE_PREFIX = 'devAssist.codeMapDone:'; // + repoKey: commits whose map was published, closed or not needed
 const PORTFOLIO_REPOS_KEY = 'devAssist.portfolioRepos'; // { ['owner/name' in lower case]: { slug, toVersion } | { off: true } }
 const PICTURE_COMMANDS_KEY = 'devAssist.pictureCommands'; // { [repository folder]: hash of the .devassist folder whose commands were allowed }
 const SOURCE_MIN = 0.5; // how sure a guessed commit must be before its version is photographed
@@ -1516,48 +1518,111 @@ async function remindPortfolio(context, repo, tag) {
 }
 
 /* ------------------------------- Code map ------------------------------ */
-let codeMapRunning = false;
+// One map at a time is made or previewed. A push asks for a map by itself when "Auto code map" is on for the repository:
+// it replaces that repository's earlier automatic preview, but waits for a preview the person opened.
+let codeMapJob = null; // { auto, root, token, panel, publishing, stopped, done, stop() }
+const codeMapQueue = new Map(); // repoKey -> the newest push that waits for a map
+const newestPush = new Map(); // repoKey -> commit: a retry or an old offer never replaces the map of a newer push
 
-// Reads the last commit, shows the map in a tab, and sends it to Azure when Publish is clicked there.
-async function codeMap(context, root) {
+const isAutoCodeMap = (context, root) => !!root && !!context.globalState.get(AUTO_CODEMAP_PREFIX + repoKey(root), false);
+const codeMapsDone = (context, root) => context.globalState.get(CODEMAP_DONE_PREFIX + repoKey(root), []);
+async function markCodeMapDone(context, root, commit) {
+  const done = codeMapsDone(context, root);
+  if (!done.includes(commit)) await context.globalState.update(CODEMAP_DONE_PREFIX + repoKey(root), [commit, ...done].slice(0, 50));
+}
+
+async function runCodeMapJob(root, auto, task) {
+  const source = new vscode.CancellationTokenSource();
+  let finish;
+  const job = {
+    auto, root, token: source.token, panel: null, publishing: false, stopped: false,
+    done: new Promise((resolve) => { finish = resolve; }),
+    stop() { // an upload is never cut off: the preview closes after it
+      job.stopped = true;
+      source.cancel();
+      if (job.panel && !job.publishing) job.panel.dispose();
+    }
+  };
+  codeMapJob = job;
+  try {
+    return await task(job);
+  } finally {
+    source.dispose();
+    codeMapJob = null;
+    finish();
+    nextAutoCodeMap();
+  }
+}
+
+// { site, az } when both are set up, else null
+function codeMapTarget(context) {
+  const site = portfolio.siteOrigin(context.globalState.get(PORTFOLIO_SITE_KEY, ''));
+  const az = getAzureSettings(context);
+  return site && az.accountUrl ? { site, az } : null;
+}
+
+// The website project of a repository, asked for when it is not known yet. '' when cancelled.
+async function linkedProject(context, site, repo) {
+  const entry = portfolioRepo(context, repo);
+  if (entry.slug) return entry.slug;
+  const slug = await portfolioProgress('reading your portfolio projects', (token) => choosePortfolioProject(context, site, repo, token));
+  if (slug && entry.off) await savePortfolioRepo(context, repo, { slug, off: true }); // choosing here must not turn the highlight reminders on
+  return slug;
+}
+
+// What GitHub says about the repository without signing in: what visitors can see
+async function publicRepo(repo, token) {
+  try {
+    return await profile.api(`/repos/${repo.split('/').map(encodeURIComponent).join('/')}`, token);
+  } catch (err) {
+    if (err.status === 404) throw new Error(`${repo} is not public on GitHub, so its code map can't be published.`);
+    throw err;
+  }
+}
+
+// { map, warnings, title } for a commit, or null when cancelled.
+async function makeCodeMap(root, commit, { repo, site, slug }, token) {
+  const config = codemap.readConfig(root);
+  const project = await portfolio.readProjectPage(site, slug, token);
+  const { sources, skipped } = await codemap.readSources(root, commit, config);
+  if (token.isCancellationRequested) return null;
+  const { warnings, ...graph } = await codemap.buildGraph(sources, config, repo.split('/')[1]);
+  if (token.isCancellationRequested) return null;
+  const { version } = await filledVersion(root, commit, await listCommits(root));
+  const map = { schema: codemap.SCHEMA, repository: repo, version: version || (await branchTag(root)).replace(/^v/i, ''), commit, generated: new Date().toLocaleDateString('en-CA'), ...graph };
+  if (!(await isPushed(root, commit))) warnings.unshift('This commit is not on GitHub yet, so the "View on GitHub" links would not work. Push it before you publish.');
+  if (await codemap.hasUncommitted(root)) warnings.push('You have uncommitted changes. They are not on the map, which is made from the last commit.');
+  if (skipped.length) warnings.push(`Left out because they are very large: ${skipped.join(', ')}.`);
+  if (!(project.highlights || []).length) warnings.push(`${project.title} has no published highlights yet. The website shows its map once it has.`);
+  log(`Code map: ${map.files.length} files and ${map.links.length} links for ${slug}.${warnings.length ? ` Notes: ${warnings.join(' ')}` : ''}`);
+  return { map, warnings, title: project.title };
+}
+
+const codeMapAddress = (az, slug) => `${az.accountUrl.replace(/\/+$/, '')}/${codemap.CONTAINER}/${slug}.json`;
+
+// Shows the preview, and sends the map to Azure when Publish is clicked there.
+async function previewCodeMap(context, root, made, az, slug, job) {
+  const address = codeMapAddress(az, slug);
+  await reviewCodeMap(made, address, job, async () => {
+    const sent = await publishCodeMap(az, `${slug}.json`, address, made);
+    if (sent) await markCodeMapDone(context, root, made.map.commit);
+    return sent;
+  });
+}
+
+// The command: reads the last commit and shows its map in front.
+async function codeMap(context, root, job) {
   const target = await portfolioTarget(context, root);
   if (!target) return;
   const { repo, site, az } = target;
-  const entry = portfolioRepo(context, repo);
   try {
-    let { slug } = entry;
-    if (!slug) {
-      slug = await portfolioProgress('reading your portfolio projects', (token) => choosePortfolioProject(context, site, repo, token));
-      if (!slug) return;
-      if (entry.off) await savePortfolioRepo(context, repo, { slug, off: true }); // choosing here must not turn the highlight reminders on
-    }
+    const slug = await linkedProject(context, site, repo);
+    if (!slug) return;
     const made = await portfolioProgress('making the code map', async (token) => {
-      const config = codemap.readConfig(root);
-      try {
-        await profile.api(`/repos/${repo.split('/').map(encodeURIComponent).join('/')}`, token); // without signing in: what visitors can see
-      } catch (err) {
-        if (err.status === 404) throw new Error(`${repo} is not public on GitHub, so its code map can't be published.`);
-        throw err;
-      }
-      const project = await portfolio.readProjectPage(site, slug, token);
-      const commit = await headHash(root);
-      const { sources, skipped } = await codemap.readSources(root, commit, config);
-      if (token.isCancellationRequested) return null;
-      const { warnings, ...graph } = await codemap.buildGraph(sources, config, repo.split('/')[1]);
-      if (token.isCancellationRequested) return null;
-      const { version } = await filledVersion(root, commit, await listCommits(root));
-      const map = { schema: codemap.SCHEMA, repository: repo, version: version || (await branchTag(root)).replace(/^v/i, ''), commit, generated: new Date().toLocaleDateString('en-CA'), ...graph };
-      if (!(await isPushed(root, commit))) warnings.unshift('This commit is not on GitHub yet, so the "View on GitHub" links would not work. Push it before you publish.');
-      if (await codemap.hasUncommitted(root)) warnings.push('You have uncommitted changes. They are not on the map, which is made from the last commit.');
-      if (skipped.length) warnings.push(`Left out because they are very large: ${skipped.join(', ')}.`);
-      if (!(project.highlights || []).length) warnings.push(`${project.title} has no published highlights yet. The website shows its map once it has.`);
-      return { map, warnings, title: project.title };
+      await publicRepo(repo, token);
+      return makeCodeMap(root, await headHash(root), { repo, site, slug }, token);
     });
-    if (!made) return;
-    log(`Code map: ${made.map.files.length} files and ${made.map.links.length} links for ${slug}.${made.warnings.length ? ` Notes: ${made.warnings.join(' ')}` : ''}`);
-    const name = `${slug}.json`;
-    const address = `${az.accountUrl.replace(/\/+$/, '')}/${codemap.CONTAINER}/${name}`;
-    await reviewCodeMap(made, address, () => publishCodeMap(az, name, address, made));
+    if (made) await previewCodeMap(context, root, made, az, slug, job);
   } catch (err) {
     if (err.message === 'Cancelled.') return;
     log(`Code map: ${err.message}`);
@@ -1565,24 +1630,121 @@ async function codeMap(context, root) {
   }
 }
 
-// Shows the preview until it is closed or `publish` succeeds.
-function reviewCodeMap({ map, warnings, title }, address, publish) {
-  const panel = vscode.window.createWebviewPanel('devAssist.codeMap', `Code map: ${title}`, vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] });
+// After a push: opens a preview beside the editor when the map differs from the published one. `asked`: the person clicked
+// a button for it, so the outcome is always shown.
+async function autoCodeMap(context, push, job) {
+  const { root, commit, branch, asked } = push;
+  const id = shortHash(commit);
+  const quietly = (task) => vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'DevAssist: making the code map…' }, task);
+  const again = () => {
+    if (newestPush.get(repoKey(root)) === commit) requestAutoCodeMap(context, { ...push, asked: true });
+    else vscode.window.showInformationMessage('DevAssist: a newer commit was pushed since, so this code map is no longer needed.');
+  };
+  try {
+    const repo = await githubRepo(root);
+    if (!repo) return log('Auto code map skipped: the origin remote is not a GitHub repository.');
+    const main = (await quietly(() => publicRepo(repo, job.token))).default_branch;
+    if (branch !== main) return log(`Auto code map skipped: commit ${id} was pushed to ${branch}, not to the default branch ${main}.`);
+    const target = codeMapTarget(context);
+    if (!target) {
+      log('Auto code map skipped: the portfolio website or the storage account is not set.');
+      portfolioTarget(context, root); // shows what is missing. Not awaited: a toast only resolves when it is dismissed
+      return;
+    }
+    const { site, az } = target;
+    const slug = portfolioRepo(context, repo).slug || (asked ? await linkedProject(context, site, repo) : '');
+    if (!slug) {
+      log(`Auto code map skipped: no website project was chosen for ${repo}.`);
+      if (!asked) {
+        vscode.window.showWarningMessage(`DevAssist: no code map was made, because no project on your website is linked to ${repo}.`, 'Choose project')
+          .then((pick) => { if (pick) again(); });
+      }
+      return;
+    }
+    if (job.stopped) return;
+    const { made, same } = await quietly(async () => {
+      const result = await makeCodeMap(root, commit, { repo, site, slug }, job.token);
+      return { made: result, same: !!result && await isPublishedMap(codeMapAddress(az, slug), result.map, job.token) };
+    });
+    if (!made || job.stopped) return;
+    if (same) {
+      log(`Auto code map skipped: the published map of ${slug} already shows what is in commit ${id}.`);
+      await markCodeMapDone(context, root, commit);
+      if (asked) vscode.window.showInformationMessage(`DevAssist: the published code map of ${made.title} is already up to date.`);
+      return;
+    }
+    await previewCodeMap(context, root, made, az, slug, job);
+    await markCodeMapDone(context, root, commit); // closed without publishing counts too
+  } catch (err) {
+    if (job.stopped || err.message === 'Cancelled.') return;
+    log(`Auto code map: ${err.message}`);
+    vscode.window.showErrorMessage(`DevAssist: no code map was made for commit ${id} in ${path.basename(root)}. ${err.message}`, 'Try again')
+      .then((pick) => { if (pick) again(); });
+  }
+}
+
+// Whether visitors already see this map. Not being able to tell counts as no: the preview then opens.
+async function isPublishedMap(address, map, token) {
+  try {
+    const r = await profile.get(address, token);
+    return r.status === 200 && codemap.sameMap(JSON.parse(r.body), map);
+  } catch (err) {
+    if (err.message === 'Cancelled.') throw err;
+    log(`Code map: the published map could not be compared: ${err.message}`);
+    return false;
+  }
+}
+
+// `push` is { root, commit, branch, asked }.
+function requestAutoCodeMap(context, push) {
+  const key = repoKey(push.root);
+  newestPush.set(key, push.commit);
+  codeMapQueue.set(key, () => {
+    if (!push.asked && codeMapsDone(context, push.root).includes(push.commit)) return log(`Auto code map skipped: commit ${shortHash(push.commit)} already had its code map.`);
+    runCodeMapJob(push.root, true, (job) => autoCodeMap(context, push, job)).catch((err) => log(`Auto code map: ${err.message}`));
+  });
+  if (!codeMapJob) return nextAutoCodeMap();
+  if (codeMapJob.auto && repoKey(codeMapJob.root) === key) return codeMapJob.stop();
+  log(`Auto code map for commit ${shortHash(push.commit)} waits until the open code map is closed.`);
+}
+
+function nextAutoCodeMap() {
+  while (!codeMapJob && codeMapQueue.size) {
+    const [key, start] = codeMapQueue.entries().next().value;
+    codeMapQueue.delete(key);
+    start();
+  }
+}
+
+// Shows the preview until it is closed or `publish` succeeds. An automatic one opens beside the editor and leaves the
+// focus alone: VS Code can't open a tab like this in the background of the same group.
+function reviewCodeMap({ map, warnings, title }, address, job, publish) {
+  const inUse = vscode.window.tabGroups.activeTabGroup.tabs.length > 0;
+  const where = job.auto ? { viewColumn: inUse ? vscode.ViewColumn.Beside : vscode.ViewColumn.Active, preserveFocus: true } : vscode.ViewColumn.Active;
+  const panel = vscode.window.createWebviewPanel('devAssist.codeMap', `Code map: ${title}`, where, { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] });
+  job.panel = panel;
+  if (job.auto) {
+    log(`Auto code map: the preview of ${title} is open.`);
+    vscode.window.showInformationMessage(`DevAssist: a new code map of ${title} is ready. Nothing is sent until you click Publish.`, 'Show').then((pick) => {
+      if (!pick) return;
+      if (codeMapJob && codeMapJob.panel) codeMapJob.panel.reveal(); // this one, or the one that replaced it
+      else vscode.window.showInformationMessage('DevAssist: that preview was closed. Run "DevAssist: Generate Code Map" to make it again.');
+    });
+  }
   return new Promise((resolve) => {
-    let busy = false;
     let closed = false;
     panel.onDidDispose(() => { closed = true; resolve(); });
     panel.webview.onDidReceiveMessage(async (msg) => {
       if (msg === 'json') return openUntitled(JSON.stringify(map, null, 2) + '\n', 'json');
       if (msg === 'cancel') return panel.dispose();
-      if (msg !== 'publish' || busy) return;
-      busy = true;
-      panel.webview.postMessage({ busy });
+      if (msg !== 'publish' || job.publishing) return;
+      job.publishing = true;
+      panel.webview.postMessage({ busy: true });
       const sent = await publish();
-      busy = false;
+      job.publishing = false;
       if (closed) return;
-      if (sent) panel.dispose();
-      else panel.webview.postMessage({ busy });
+      if (sent || job.stopped) panel.dispose();
+      else panel.webview.postMessage({ busy: false });
     });
     panel.webview.html = previewHtml(map, { title, target: address, warnings });
   });
@@ -1609,8 +1771,9 @@ async function publishCodeMap(az, name, address, { map, title }) {
   return true;
 }
 
-// After a release: offers a new code map, unless that was turned off for this repository.
-async function remindCodeMap(context, repo, tag) {
+// After a release: offers a new code map, unless that was turned off for this repository or a push makes one anyway.
+async function remindCodeMap(context, root, repo, tag) {
+  if (isAutoCodeMap(context, root)) return;
   const off = context.globalState.get(CODEMAP_OFF_KEY, []);
   if (off.includes(repo.toLowerCase())) return;
   const pick = await vscode.window.showInformationMessage(`DevAssist: ${tag} is out. Make a new code map for your portfolio website?`, 'Generate code map', "Don't ask for this repository");
@@ -1618,14 +1781,15 @@ async function remindCodeMap(context, repo, tag) {
   else if (pick) await context.globalState.update(CODEMAP_OFF_KEY, [...new Set([...context.globalState.get(CODEMAP_OFF_KEY, []), repo.toLowerCase()])]);
 }
 
-async function oneCodeMapRun(task) {
-  if (codeMapRunning) return vscode.window.showWarningMessage('DevAssist: a code map is already being made or previewed. Close its preview first.');
-  codeMapRunning = true;
-  try {
-    return await task();
-  } finally {
-    codeMapRunning = false;
+// For the command. It takes the place of an automatic preview, but never of one the person opened.
+async function oneCodeMapRun(root, task) {
+  while (codeMapJob) {
+    if (!codeMapJob.auto) return vscode.window.showWarningMessage('DevAssist: a code map is already being made or previewed. Close its preview first.');
+    if (root) codeMapQueue.delete(repoKey(root)); // the command maps the last commit
+    codeMapJob.stop();
+    await codeMapJob.done;
   }
+  return runCodeMapJob(root, false, task);
 }
 
 // Runs one portfolio job at a time.
@@ -2350,17 +2514,22 @@ async function showResendResult(context, where, text, { failed, warn, released }
   }
 }
 
-/* ------------------------ Autotag / auto release ----------------------- */
+/* ----------------- Autotag / auto release / auto code map -------------- */
 // Watches the repo's refs. When the latest commit is pushed from this computer, tags it vX.Y.Z, pushes the
-// tag, then (optional) publishes a GitHub release from output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md.
+// tag, then (optional) publishes a GitHub release from output/vX.Y.Z/RELEASE_NOTES-vX-Y-Z.md. After that comes the
+// code map, for repositories where that is on. It works without autotag too.
 // A commit pushed before watching began is never tagged by itself: the user is offered a Tag button.
+// The branch on origin that a commit was pushed to, or '' for another remote. It can differ from the local branch's name.
+const pushedBranch = (st) => (st.ref.startsWith('refs/remotes/origin/') ? st.ref.slice('refs/remotes/origin/'.length) : '');
+
 class AutoRelease {
   constructor(context) {
     this.context = context;
     this.watcher = undefined;
     this.timer = undefined;
     this.busy = false;
-    this.handled = new Set(); // commit hashes already processed this session
+    this.handled = new Set(); // commit hashes already processed by autotag this session
+    this.mapped = new Set(); // the same for the code map
     this.since = 0; // when watching this.root began, in seconds: older pushes are not new
     this.starting = false; // true until the first check after start()
     this.again = false; // a check was asked for while another was running
@@ -2370,19 +2539,22 @@ class AutoRelease {
   async start() {
     this.stop();
     const auto = getAutomation(this.context);
-    if (!auto.autoTag) {
-      log('Automation is off (Autotag is not ticked), so nothing is being watched.');
-      return;
-    }
     const root = await activeRepo(this.context);
     if (!root) {
-      log('Autotag is on, but the workspace has no git repository, so nothing is being watched.');
+      log('The workspace has no git repository, so no pushes are being watched.');
       return;
     }
+    const map = isAutoCodeMap(this.context, root);
+    if (!auto.autoTag && !map) {
+      this.root = undefined;
+      log(`Automation is off (neither Autotag nor Auto code map is ticked for ${root}), so nothing is being watched.`);
+      return;
+    }
+    this.stop(); // another start may have finished meanwhile
     this.root = root;
     this.since = Math.floor(Date.now() / 1000);
     this.starting = true;
-    log(`Watching ${root} — autotag: on, auto releaselog: ${auto.autoRelease ? 'on' : 'off'} (title: ${auto.releaseTitle}).`);
+    log(`Watching ${root} — autotag: ${auto.autoTag ? 'on' : 'off'}, auto releaselog: ${auto.autoRelease ? 'on' : 'off'} (title: ${auto.releaseTitle}), auto code map: ${map ? 'on' : 'off'}.`);
     // Pushing updates refs/remotes/<remote>/<branch>; committing updates HEAD's branch ref.
     const pattern = new vscode.RelativePattern(root, '.git/{HEAD,packed-refs,refs/heads/**,refs/remotes/**}');
     this.watcher = vscode.workspace.createFileSystemWatcher(pattern);
@@ -2414,7 +2586,10 @@ class AutoRelease {
       log('Check postponed: a previous check is still running.');
       return;
     }
-    if (!getAutomation(this.context).autoTag || !this.root) return;
+    if (!this.root) return;
+    const auto = getAutomation(this.context);
+    const map = isAutoCodeMap(this.context, this.root);
+    if (!auto.autoTag && !map) return;
     this.busy = true;
     try {
       const { root, since, starting } = this;
@@ -2428,7 +2603,9 @@ class AutoRelease {
         log(`Check skipped: HEAD ${shortHash(st.hash)} on ${st.branch} has not been pushed to ${st.remote} yet.`);
         return;
       }
-      if (this.handled.has(st.hash)) {
+      const toTag = auto.autoTag && !this.handled.has(st.hash);
+      const toMap = map && !this.mapped.has(st.hash);
+      if (!toTag && !toMap) {
         log(`Check skipped: commit ${shortHash(st.hash)} was already processed in this session.`);
         return;
       }
@@ -2439,11 +2616,21 @@ class AutoRelease {
         log(`Check skipped: commit ${shortHash(st.hash)} on ${st.remote}/${st.branch} is not a new push from this computer (pulled, or pushed earlier).`);
         return;
       }
-      this.handled.add(st.hash);
-      if (isNew) {
-        log(`Checking pushed commit ${shortHash(st.hash)} on ${st.remote}/${st.branch}.`);
-        await this.tagCommit(root, st, await this.plan(root, st.hash), { release: getAutomation(this.context).autoRelease });
-      } else await this.offer(root, st);
+      if (toTag) this.handled.add(st.hash);
+      if (toMap) this.mapped.add(st.hash);
+      let offered = null;
+      try {
+        if (toTag && isNew) {
+          log(`Checking pushed commit ${shortHash(st.hash)} on ${st.remote}/${st.branch}.`);
+          await this.tagCommit(root, st, await this.plan(root, st.hash), { release: auto.autoRelease });
+        } else if (toTag) offered = await this.offer(root, st);
+      } catch (err) { // must not stop the code map
+        log(`Unexpected error: ${err && err.stack ? err.stack : err}`);
+      }
+      if (!toMap) return;
+      // After the tag, so that the map shows its version
+      if (isNew) this.mapPush(root, st, false);
+      else (offered ? offered.answered : Promise.resolve()).then(() => this.offerMap(root, st)).catch((err) => log(`No code map offered: ${err.message}`));
     } catch (err) {
       log(`Unexpected error: ${err && err.stack ? err.stack : err}`);
     } finally {
@@ -2471,7 +2658,35 @@ class AutoRelease {
     };
   }
 
+  mapPush(root, st, asked) {
+    const branch = pushedBranch(st);
+    if (!branch) return log(`Auto code map skipped: ${st.branch} is pushed to ${st.remote}, not to origin.`);
+    requestAutoCodeMap(this.context, { root, commit: st.hash, branch, asked });
+  }
+
+  // Offers a code map for a commit that was pushed while DevAssist was not watching.
+  async offerMap(root, st) {
+    const id = shortHash(st.hash);
+    const newer = () => newestPush.has(repoKey(root)) && newestPush.get(repoKey(root)) !== st.hash;
+    if (!isAutoCodeMap(this.context, root) || newer()) return;
+    if (codeMapsDone(this.context, root).includes(st.hash)) return log(`No code map offered: commit ${id} already had its code map, or the offer was closed.`);
+    const repo = await githubRepo(root);
+    const branch = pushedBranch(st);
+    if (!repo || !branch) return log('No code map offered: the commit was not pushed to a GitHub origin remote.');
+    const main = (await publicRepo(repo)).default_branch;
+    if (branch !== main) return log(`No code map offered: commit ${id} is on ${branch}, not on the default branch ${main}.`);
+    log(`Offering a code map for commit ${id}, which was pushed without one.`);
+    const pick = await vscode.window.showInformationMessage(`DevAssist: ${path.basename(root)}: commit ${id} was pushed while DevAssist was not watching. Make a new code map?`, 'Generate code map');
+    if (!pick) {
+      await markCodeMapDone(this.context, root, st.hash);
+      return log(`The offer of a code map for commit ${id} was closed and will not be shown again.`);
+    }
+    if (newer()) return log(`No code map made for commit ${id}: a newer one was pushed since.`);
+    this.mapPush(root, st, true);
+  }
+
   // Offers to tag a commit that was pushed while DevAssist was not watching. Changes nothing by itself.
+  // Resolves { answered } when an offer was made: a promise for when it is closed, or its tag is done.
   async offer(root, st) {
     const id = shortHash(st.hash);
     if (getDismissed(this.context, root).includes(st.hash)) {
@@ -2506,7 +2721,7 @@ class AutoRelease {
     const what = plan.conflict ? `Tag it v${plan.override} or v${plan.named}?` : plan.version ? `Tag it v${plan.version}?` : 'No version was found for it. Tag it?';
     log(`Offering to tag commit ${id}, which was pushed without a version tag.`);
     // Not awaited: the toast only resolves when it is dismissed, which would leave the check "running".
-    vscode.window.showInformationMessage(`DevAssist: ${path.basename(root)}: commit ${id} "${plan.subject}" was pushed without a version tag. ${what}`, ...buttons)
+    const answered = vscode.window.showInformationMessage(`DevAssist: ${path.basename(root)}: commit ${id} "${plan.subject}" was pushed without a version tag. ${what}`, ...buttons)
       .then(async (pick) => {
         if (pick) return this.tagCommit(root, st, plan, { release: pick === 'Tag and release', asked: true });
         await dismissOffer(this.context, root, st.hash);
@@ -2516,6 +2731,7 @@ class AutoRelease {
         log(`Tagging commit ${id} failed: ${err.message}`);
         vscode.window.showErrorMessage(`DevAssist: commit ${id} was not tagged. ${err.message}`);
       });
+    return { answered };
   }
 
   // Tags a pushed commit and pushes the tag, then publishes a release if `release` is set.
@@ -2626,7 +2842,7 @@ class AutoRelease {
         if (pick && url) vscode.env.openExternal(vscode.Uri.parse(url));
       });
       remindPortfolio(this.context, repo, tag).catch((err) => log(`Portfolio reminder: ${err.message}`)); // not awaited either
-      remindCodeMap(this.context, repo, tag).catch((err) => log(`Code map reminder: ${err.message}`));
+      remindCodeMap(this.context, root, repo, tag).catch((err) => log(`Code map reminder: ${err.message}`));
     } catch (err) {
       log(`Failed to create GitHub release ${tag}: ${err.message}`);
       vscode.window.showErrorMessage(`DevAssist: could not create GitHub release ${tag} — ${err.message}`);
@@ -3303,6 +3519,7 @@ class SidebarProvider {
         log(`Clean new files could not be checked: ${cleanError}`);
       }
     }
+    const repo = root ? await githubRepo(root) : '';
     const keys = {};
     for (const p of PROVIDERS) keys[p.id] = (await this.context.secrets.get(apiKeySecret(p.id))) || '';
     this.view.webview.postMessage({
@@ -3317,6 +3534,7 @@ class SidebarProvider {
       githubUser: g.get(GITHUB_USER_KEY, ''),
       portfolioSite: g.get(PORTFOLIO_SITE_KEY, ''),
       ...getAutomation(this.context),
+      codeMap: { root: repo ? root : '', name: root ? path.basename(root) : '', on: isAutoCodeMap(this.context, root), project: repo ? portfolioRepo(this.context, repo).slug || '' : '' },
       azure: getAzureSettings(this.context),
       comments: { ...getCommentSettings(this.context), root: clean ? root : '', name: root ? path.basename(root) : '', check: !!(clean && clean.check) },
       clean: clean ? { root, name: path.basename(root), on: clean.on, text: clean.text, images: clean.images } : { failed: cleanError },
@@ -3333,6 +3551,20 @@ class SidebarProvider {
       installed: clean.installed,
       text: `${hook}. ${python ? `Python ${python.version} found.` : 'Python 3.10 or later was not found.'}`
     });
+  }
+
+  // After saving with "Auto code map" on: asks which website project the repository is, if that is not known.
+  async linkCodeMap(root) {
+    const target = codeMapTarget(this.context);
+    if (!target) return; // the form warned about it
+    try {
+      const repo = await githubRepo(root);
+      if (repo) await linkedProject(this.context, target.site, repo);
+    } catch (err) {
+      if (err.message === 'Cancelled.') return;
+      log(`Auto code map: the website's projects could not be read: ${err.message}`);
+      vscode.window.showErrorMessage(`DevAssist: the settings are saved, but your website's projects could not be read. ${err.message}`);
+    }
   }
 
   resolveWebviewView(view) {
@@ -3557,14 +3789,18 @@ class SidebarProvider {
           if (az.accountUrl && az.container) await this.context.secrets.delete(LEGACY_AZURE_SECRET);
           const base = (await activeRepo(this.context)) || workspaceDir();
           await this.context.workspaceState.update(README_PATH_KEY, normalizeReadmePath(msg.readmePath, base));
+          const map = msg.codeMap || {};
+          const mapRoot = (await workspaceRepos()).some((r) => r.root === map.root) ? map.root : '';
+          if (mapRoot) await g.update(AUTO_CODEMAP_PREFIX + repoKey(mapRoot), map.on ? true : undefined);
           const clean = msg.clean || {};
           if ((await workspaceRepos()).some((r) => r.root === clean.root)) {
             await saveCleaning(this.context, clean.root, { on: !!clean.on, text: !!clean.text, images: !!clean.images });
             await saveCommentCheck(this.context, clean.root, !!(msg.comments || {}).check);
           }
-          log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, release title: ${msg.releaseTitle}, Azure upload: ${AZURE_SENDS.includes((msg.azure || {}).send) ? msg.azure.send : 'off'}.`);
+          log(`Settings saved — provider: ${getProvider(msg.provider).id}, autotag: ${!!msg.autoTag}, auto releaselog: ${!!msg.autoTag && !!msg.autoRelease}, auto code map: ${isAutoCodeMap(this.context, base)}, release title: ${msg.releaseTitle}, Azure upload: ${AZURE_SENDS.includes((msg.azure || {}).send) ? msg.azure.send : 'off'}.`);
           this.onSettingsSaved();
           this.view.webview.postMessage({ type: 'settingsSaved' });
+          if (mapRoot && map.on) await this.linkCodeMap(mapRoot);
           break;
         }
         case 'delete': {
@@ -3664,7 +3900,10 @@ function activate(context) {
       const presetText = fs.readFileSync(path.join(sidebar.presetsDir, preset.id), 'utf8');
       if (ai) await onePortfolioRun(async () => retakePictures(context, presetText, ai, await activeRepo(context)));
     }),
-    command('devAssist.codeMap', () => oneCodeMapRun(async () => codeMap(context, await activeRepo(context)))),
+    command('devAssist.codeMap', async () => {
+      const root = await activeRepo(context);
+      await oneCodeMapRun(root, (job) => codeMap(context, root, job));
+    }),
     command('devAssist.resendLogs', () => oneLogsJob('Resend logs', async () => resendLogs(context, await activeRepo(context)))),
     command('devAssist.commentFiles', async (options) => {
       await oneCommentRun(async () => commentFiles(context, await activeRepo(context), { redo: !!(options && options.redo) }));

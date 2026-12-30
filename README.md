@@ -16,6 +16,7 @@ DevAssist is a VS Code extension for developers that runs AI presets on your git
 - **Git status**: the sidebar shows the branch and the files and lines changed since the last push.
 - **Autotag**: when enabled, a commit you push is tagged `vX.Y.Z` and the tag is pushed.
 - **Auto releaselog**: when enabled, a newly created tag gets a published GitHub release built from your release notes.
+- **Auto code map**: when enabled, a push to the default branch opens a preview of the new code map, ready to publish.
 - **Clean new files**: when enabled, a pre-commit hook removes hidden characters and image metadata from files that are new to the repository.
 - **Comment files**: let Claude Sonnet comment your code files with the whole project as context. DevAssist tracks which files are done.
 - **Azure upload**: when enabled, generated changelogs or release notes are sent to an Azure Blob Storage container.
@@ -295,7 +296,7 @@ Run **DevAssist: Generate Code Map** from the Command Palette. It reads the acti
 - C#, JavaScript and Python are read by a real parser. Razor, HTML, CSS and SQL are read by simpler rules. TypeScript is not supported yet.
 - When a name could mean more than one file, no link is made.
 - Libraries, minified files, build output, EF Core migrations, designer files, folders named `vendor`, and files and folders starting with a dot are always left out. A map holds up to 400 files.
-- After **Auto releaselog** publishes a release, DevAssist offers to make a new map. **Don't ask for this repository** turns that off.
+- After **Auto releaselog** publishes a release, DevAssist offers to make a new map. **Don't ask for this repository** turns that off. Repositories with **Auto code map** on don't get this offer.
 
 To leave out more files or add links that can't be found in the code, create `.devassist/codemap.json` in the project. The file in your working folder is used, so it need not be committed.
 
@@ -310,6 +311,20 @@ To leave out more files or add links that can't be found in the code, create `.d
 
 - `ignore`: files or folders. `*` stands for any part of a name and `**` for any folders. Without a slash inside it, a pattern counts in every folder.
 - `links`: paths from the root of the repository, with an optional label of up to 80 characters.
+
+#### Make one after each push
+
+Tick **Auto code map** under **Publishing** in Settings and click **Save**. It is saved for the repository chosen in the sidebar and works with or without **Autotag**. If the repository is not linked to a project on your website yet, you choose it after saving. Ticking it also shows the storage account under **Azure upload** when sending logs is off.
+
+From then on, when you push the latest commit from this computer to the default branch on GitHub, DevAssist makes a new map and opens its preview beside your editor. Nothing is sent until you click **Publish**.
+
+- The map is made after tagging and the release are finished, so it shows the new version. It is also made when they fail.
+- No preview opens when the published map already shows the same files, links and line numbers, for example after a change to only the README. The website then keeps showing the earlier commit and version.
+- A new push replaces an automatic preview that is still open. A preview you opened yourself stays, and the new one follows when you close it.
+- A preview you close without publishing is not opened again for that commit. Run **DevAssist: Generate Code Map** to make it anyway.
+- As with Autotag, pushes are noticed once the DevAssist sidebar was opened or one of its commands was used in the window. For a push made before that, a notification offers the map once.
+- Only the repository chosen in the sidebar is watched, and only pushes to `origin` count.
+- If a map can't be made, a notification gives the reason and **Try again**. Skipped pushes are listed in the **DevAssist** output.
 
 ### Upload logs to Azure
 
@@ -368,6 +383,7 @@ The form has five dropdowns, with README location, GitHub username and Portfolio
 | Publishing | Autotag | Tags the commits you push and pushes the tags | Off |
 | Publishing | Auto releaselog | Publishes a GitHub release. Requires Autotag | Off |
 | Publishing | Release title | Version number or commit message | Version number |
+| Publishing | Auto code map | Opens a preview of a new code map after a push to the default branch, saved per repository | Off |
 | Comments | Provider and model | Writes the comments | Claude Code, `sonnet` |
 | Comments | Largest request | Most that is sent at once, in MB. Lower it for models that accept less | 2 |
 | Comments | Check new files before commit | Stops commits with new files that have no comments, saved per repository | Off |

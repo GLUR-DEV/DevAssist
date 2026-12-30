@@ -125,4 +125,10 @@ async function readSources(root, ref, config) {
 // Changes to tracked files that the map does not show, because it is made from the last commit
 const hasUncommitted = async (root) => !!(await git(root, ['status', '--porcelain', '--untracked-files=no'])).trim();
 
-module.exports = { SCHEMA, CONTAINER, CONFIG_FILE, parseConfig, readConfig, ignorePattern, buildGraph, readSources, hasUncommitted };
+// Whether two maps show the same. The commit, version and date alone don't count as a difference.
+function sameMap(a, b) {
+  const shown = (map) => JSON.stringify({ ...map, commit: '', version: '', generated: '' });
+  return shown(a) === shown(b);
+}
+
+module.exports = { SCHEMA, CONTAINER, CONFIG_FILE, sameMap, parseConfig, readConfig, ignorePattern, buildGraph, readSources, hasUncommitted };

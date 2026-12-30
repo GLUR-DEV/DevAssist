@@ -231,6 +231,11 @@ function getHtml(cspSource) {
             </select>
             <span class="hint">Used for the title of the GitHub release. Applies when Auto releaselog is on.</span>
           </label>
+          <label class="check"><input id="autoCodeMap" type="checkbox" /> Auto code map
+            <span class="hint">After a push to the default branch, make a new code map and open its preview. Nothing is sent until you click Publish. Works without Autotag.</span>
+          </label>
+          <span id="codeMapRepo" class="hint"></span>
+          <div id="codeMapStatus" class="status"></div>
         </div>
       </details>
       <details id="commentsGroup" class="group">
@@ -825,11 +830,23 @@ function getHtml(cspSource) {
     if (!clean.python) return 'Python missing';
     return (clean.on || comments.check) && !clean.installed ? 'Hook missing' : '';
   }
+  // What an automatic code map still needs. It can be saved without, so this only warns.
+  function codeMapMissing() {
+    var site = $('portfolioSite').value.trim();
+    if (!$('autoCodeMap').checked) return { short: '', text: '' };
+    if (!az.url) return { short: 'No storage account', text: 'Choose a storage account under Azure upload. Sending logs can stay off.' };
+    if (site && (site.toLowerCase().indexOf('https://') !== 0 || site.length < 9)) return { short: 'No website', text: 'Enter your portfolio website as a full https:// address.' };
+    return { short: '', text: '' };
+  }
   function syncSummaries() {
     var info = providerInfo(st.current);
     var model = $('model').value.trim() || info.defaultModel;
     setSummary('ai', String(info.label || info.id).replace(/ [(].*[)]$/, '') + (model ? ' · ' + model : ''), aiWarning(model));
-    setSummary('publishing', !$('autoTag').checked ? 'Off' : $('autoRelease').checked ? 'Autotag + release' : 'Autotag');
+    var publishing = [$('autoTag').checked && 'Autotag', $('autoRelease').checked && 'release', $('autoCodeMap').checked && 'code map'].filter(Boolean).join(' + ');
+    var missing = codeMapMissing();
+    setSummary('publishing', publishing ? publishing.charAt(0).toUpperCase() + publishing.slice(1) : 'Off', missing.short);
+    $('codeMapStatus').textContent = missing.text;
+    $('codeMapStatus').className = 'status' + (missing.text ? ' err' : '');
     var commentModel = $('commentsModel').value.trim() || $('commentsModel').placeholder;
     setSummary('comments', commentModel + ($('commentsCheck').checked ? ', check on' : ''), $('commentsCheck').checked ? hookWarning() : '');
     var what = [$('cleanText').checked && 'Text', $('cleanImages').checked && 'images'].filter(Boolean).join(' + ');
@@ -950,7 +967,7 @@ function getHtml(cspSource) {
     loadContainers();
   }
   function syncAzure() {
-    var on = $('azureSend').value !== 'off';
+    var on = $('azureSend').value !== 'off' || $('autoCodeMap').checked; // the code map goes to the same storage account
     $('azureFields').hidden = !on;
     if (!on || azureChecked || !$('azureGroup').open) return;
     azureChecked = true;
@@ -976,6 +993,9 @@ function getHtml(cspSource) {
     return null;
   }
   $('autoTag').addEventListener('change', syncAutoRelease);
+  $('autoCodeMap').addEventListener('change', syncAzure);
+
+  var codeMap = {}; // as saved
 
   var clean = {}; // what is known about cleaning in this repository; checked, python and installed arrive later
   var cleanRoot = '';
@@ -1024,6 +1044,7 @@ function getHtml(cspSource) {
       autoTag: $('autoTag').checked,
       autoRelease: $('autoRelease').checked,
       releaseTitle: $('releaseTitle').value,
+      codeMap: { root: codeMap.root || '', on: $('autoCodeMap').checked },
       readmePath: $('readmePath').value,
       githubUser: $('githubUser').value,
       portfolioSite: $('portfolioSite').value,
@@ -1097,6 +1118,12 @@ function getHtml(cspSource) {
       $('autoTag').checked = !!msg.autoTag;
       $('autoRelease').checked = !!msg.autoRelease;
       $('releaseTitle').value = msg.releaseTitle === 'commit' ? 'commit' : 'version';
+      codeMap = msg.codeMap || {};
+      $('autoCodeMap').checked = !!codeMap.root && !!codeMap.on;
+      $('autoCodeMap').disabled = !codeMap.root;
+      $('autoCodeMap').parentNode.classList.toggle('disabled', !codeMap.root);
+      $('codeMapRepo').textContent = !codeMap.root ? 'Auto code map needs a repository with a GitHub origin remote.'
+        : 'Repository for Auto code map: ' + codeMap.name + '. ' + (codeMap.project ? 'Website project: ' + codeMap.project + '.' : 'You choose its website project after saving.');
       comments = msg.comments || {};
       $('commentsProvider').textContent = '';
       st.providers.forEach(function (p) {
